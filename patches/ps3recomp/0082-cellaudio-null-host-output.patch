@@ -1,0 +1,294 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] cellAudio: a null host output (PS3_AUDIO_OUT=null) that
+ consumes blocks at the console's rate
+
+Upstream: not yet submitted; written to be upstreamed (generic, no title names
+in the code paths)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0081)
+
+What:
+- Unattended runs must be silent. PS3_NO_AUDIO makes cellAudioInit fail, so a
+  title takes its no-audio path (different timing, different code); PS3_MUTE
+  only exists on the WASAPI backend. Off Windows there was no way to run a
+  title with working audio and no sound.
+- PS3_AUDIO_OUT=null: cellAudioInit opens no host device (no SDL audio
+  subsystem, no WASAPI endpoint) and logs "[cellAudio] host output: null".
+  The mixing thread still mixes, clears and advances every running port one
+  block per 256 samples at 48 kHz on the monotonic clock (187.5 blocks a
+  second, the console's rate) and sends the per-block notify events, so read
+  indices, block tags, timestamps and audio-clocked titles behave as with a
+  device. A backlog over 50 ms is dropped, as the Windows no-device path does.
+- Without the variable Init logs "[cellAudio] host output: device" after a
+  device opened; nothing else changes.
+
+Test: tools/test_audio_null_output.py (tests/test_audio_null_output.c, the
+real cellAudio.c): Init with PS3_AUDIO_OUT=null leaves SDL's audio subsystem
+unstarted, blocks are consumed at 187.5/s within 3% (measured over 2 s via
+the notify events), a started port's PCM is consumed, and still no device
+after mixing. 3 of the checks fail on 0081 (run with SDL_AUDIODRIVER=dummy:
+the device is opened, 179.8 blocks/s).
+
+diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
+index 02b751b2..e124cc4c 100644
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -10,6 +10,15 @@
+  *   - Everywhere else / if PS3RECOMP_AUDIO_USE_SDL2 defined: SDL2 audio
+  *
+  * Define PS3RECOMP_AUDIO_USE_SDL2 to force SDL2 backend on Windows.
++ *
++ * PS3_AUDIO_OUT=null: a null host output. No host audio device is opened
++ * (no SDL audio subsystem, no WASAPI endpoint), and the mixing thread still
++ * consumes one block of every running port per 256 samples at 48 kHz on the
++ * host's monotonic clock, as the console's audio hardware does: read indices,
++ * block tags, timestamps and the per-block notify events advance at 187.5
++ * blocks a second. For unattended runs that must be silent without changing
++ * the title's audio-driven timing (unlike PS3_NO_AUDIO, which makes Init fail
++ * and sends the title down its no-audio path).
+  */
+ 
+ #include "../../runtime/memory/vm.h"   /* vm_commit */
+@@ -155,6 +164,16 @@ static int           s_mix_thread_live = 0;
+ #endif
+ static mutex_t       s_audio_mutex;
+ 
++/* PS3_AUDIO_OUT=null (see the header): no device, clock pacing. Read once,
++ * at cellAudioInit. */
++static int           s_audio_null = 0;
++
++static int audio_out_is_null(void)
++{
++    const char* e = getenv("PS3_AUDIO_OUT");
++    return e && strcmp(e, "null") == 0;
++}
++
+ /* Output mix buffer (stereo, one block worth) */
+ static float s_mix_buffer[CELL_AUDIO_BLOCK_SAMPLES * 2];
+ 
+@@ -588,7 +607,7 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
+     LARGE_INTEGER qf, q0; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
+     unsigned long long blocks = 0;
+     while (s_mix_thread_running) {
+-        const int room = audio_backend_room();
++        const int room = s_audio_null ? -1 : audio_backend_room();
+         if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { audio_backend_wait(); continue; }
+ #if AUDIO_BACKEND_WASAPI
+         /* Device queue under half a block: it is about to play silence (an
+@@ -654,6 +673,37 @@ static void* audio_mix_thread_func(void* arg)
+     (void)arg;
+     printf("[cellAudio] Mixing thread started\n");
+ 
++    if (s_audio_null) {
++        /* Null output: one block per 256/48000 s on the monotonic clock, the
++         * console's rate, with nothing submitted to any device. Like the
++         * Windows no-device path, a backlog over 50 ms (the process was
++         * stopped, a debugger) is dropped rather than mixed in a burst. */
++        struct timespec t0;
++        clock_gettime(CLOCK_MONOTONIC, &t0);
++        u64 base_ns = (u64)t0.tv_sec * 1000000000ULL + (u64)t0.tv_nsec;
++        u64 blocks = 0;
++        while (s_mix_thread_running) {
++            struct timespec ts;
++            clock_gettime(CLOCK_MONOTONIC, &ts);
++            const u64 now = (u64)ts.tv_sec * 1000000000ULL + (u64)ts.tv_nsec;
++            const u64 due = base_ns + blocks * CELL_AUDIO_BLOCK_SAMPLES * 1000000000ULL /
++                                      CELL_AUDIO_SAMPLE_RATE;
++            if (now < due) {
++                const u64 wait_us = (due - now) / 1000ULL;
++                usleep(wait_us > 0 ? (useconds_t)wait_us : 1);
++                continue;
++            }
++            if (now - due > 50000000ULL)
++                base_ns = now - blocks * CELL_AUDIO_BLOCK_SAMPLES * 1000000000ULL /
++                                CELL_AUDIO_SAMPLE_RATE;
++            blocks++;
++            audio_mix_one_block();
++            audio_notify_event_queues();
++        }
++        printf("[cellAudio] Mixing thread stopped\n");
++        return NULL;
++    }
++
+     while (s_mix_thread_running) {
+         audio_mix_one_block();
+         audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
+@@ -739,10 +789,17 @@ s32 cellAudioInit(void)
+     memset(s_notify_queues, 0, sizeof(s_notify_queues));
+     mutex_init(&s_audio_mutex);
+ 
+-    if (audio_backend_init() < 0) {
++    s_audio_null = audio_out_is_null();
++    if (s_audio_null) {
++        printf("[cellAudio] host output: null (PS3_AUDIO_OUT=null) -- no host audio device"
++               " opened; blocks consumed on the clock at 187.5/s\n");
++    } else if (audio_backend_init() < 0) {
+         printf("[cellAudio] WARNING: Audio backend init failed, continuing silently\n");
+         /* Don't fail -- games should still run without audio */
++    } else {
++        printf("[cellAudio] host output: device\n");
+     }
++    fflush(stdout);
+ 
+ 
+ #ifdef _WIN32
+diff --git a/tests/test_audio_null_output.c b/tests/test_audio_null_output.c
+new file mode 100644
+index 00000000..8597f390
+--- /dev/null
++++ b/tests/test_audio_null_output.c
+@@ -0,0 +1,85 @@
++/* cellAudio's null host output (PS3_AUDIO_OUT=null), through the real
++ * libs/audio/cellAudio.c. Run by tools/test_audio_null_output.py.
++ *  - Init opens no host audio device: SDL's audio subsystem is never started.
++ *  - The mixing thread still consumes blocks at the console's rate, 256
++ *    samples at 48 kHz (187.5 blocks a second): the per-block notify events
++ *    and a running port's read index both advance at that rate.
++ *  - A port's PCM is consumed (the block is cleared after it is read). */
++#include "../libs/audio/cellAudio.h"
++#include "../runtime/memory/vm.h"
++#include "../runtime/ppu/ppu_memory.h"
++#include <SDL2/SDL.h>
++#include <stdio.h>
++#include <string.h>
++#include <stdlib.h>
++#include <pthread.h>
++#include <time.h>
++#include <unistd.h>
++
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++uint32_t ppu_hle_inject_base;
++void ppu_resv_break_store(uint64_t a) { (void)a; }
++
++/* The event-queue calls cellAudio makes: one queue, every push counted. */
++static volatile unsigned long g_pushes;
++int sys_event_queue_push_by_id(uint32_t q, uint64_t s, uint64_t d1, uint64_t d2, uint64_t d3)
++{ (void)q; (void)s; (void)d1; (void)d2; (void)d3; __atomic_add_fetch(&g_pushes, 1, __ATOMIC_RELAXED); return 0; }
++uint32_t sys_event_find_queue_by_key(uint64_t k) { (void)k; return 7; }
++uint32_t sys_event_queue_create_direct(uint64_t k, int32_t n) { (void)k; (void)n; return 7; }
++
++static int fails;
++#define CHECK(c, ...) do { const int ok_ = (c); printf(ok_ ? "[PASS] " : "[FAIL] "); printf(__VA_ARGS__); \
++                           printf("\n"); if (!ok_) fails++; } while (0)
++
++static double now_s(void)
++{
++    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
++    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
++}
++
++int main(void)
++{
++    setvbuf(stdout, NULL, _IONBF, 0);
++    if (vm_init() != CELL_OK) { printf("[FAIL] vm_init\n"); return 1; }
++    vm_commit(0x10000, 0x10000);
++
++    CHECK(cellAudioInit() == CELL_OK, "cellAudioInit with PS3_AUDIO_OUT=null");
++    CHECK(SDL_WasInit(SDL_INIT_AUDIO) == 0, "no host audio device opened (SDL audio not started)");
++
++    /* Notify queue (id at 0x10000, key at 0x10008) and one 2-channel 8-block port. */
++    CHECK(cellAudioCreateNotifyEventQueue((u32*)(uintptr_t)0x10000, (u64*)(uintptr_t)0x10008)
++          == CELL_OK, "notify queue created");
++    vm_write64(0x10100, CELL_AUDIO_PORT_2CH);
++    vm_write64(0x10108, CELL_AUDIO_BLOCK_8);
++    vm_write64(0x10110, 0); vm_write64(0x10118, 0);
++    CHECK(cellAudioPortOpen((const CellAudioPortParam*)(uintptr_t)0x10100,
++                            (u32*)(uintptr_t)0x10200) == CELL_OK, "port opened");
++    const u32 port = vm_read32(0x10200);
++    float* pcm = (float*)(vm_base + VM_AUDIO_BASE + port * VM_AUDIO_PORT_SIZE);
++    for (int i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2 * 8; i++) pcm[i] = 0.5f;
++    CHECK(cellAudioPortStart(port) == CELL_OK, "port started");
++
++    /* Measure over 2 s, after a short settle. */
++    usleep(100000);
++    const unsigned long p0 = g_pushes;
++    const double t0 = now_s();
++    usleep(2000000);
++    const unsigned long p1 = g_pushes;
++    const double t1 = now_s();
++    const double rate = (double)(p1 - p0) / (t1 - t0);
++    CHECK(rate > 187.5 * 0.97 && rate < 187.5 * 1.03,
++          "blocks consumed at %.1f/s (console 187.5/s, within 3%%)", rate);
++
++    int cleared = 1;
++    for (int i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2 * 8; i++) if (pcm[i] != 0.0f) { cleared = 0; break; }
++    CHECK(cleared, "the port's PCM was consumed (every block cleared)");
++    CHECK(SDL_WasInit(SDL_INIT_AUDIO) == 0, "still no host audio device after mixing");
++
++    CHECK(cellAudioPortStop(port) == CELL_OK, "port stopped");
++    CHECK(cellAudioQuit() == CELL_OK, "cellAudioQuit");
++    printf(fails ? "FAILED: %d\n" : "all passed\n", fails);
++    return fails ? 1 : 0;
++}
+diff --git a/tools/test_audio_null_output.py b/tools/test_audio_null_output.py
+new file mode 100755
+index 00000000..f1836dfa
+--- /dev/null
++++ b/tools/test_audio_null_output.py
+@@ -0,0 +1,63 @@
++#!/usr/bin/env python3
++"""cellAudio's null host output (PS3_AUDIO_OUT=null).
++
++Unattended runs must be silent, but a title's audio-driven timing (movie
++clocks computed from samples handed to the port, mixers woken by the per-block
++notify event) must not change. With PS3_AUDIO_OUT=null cellAudioInit opens no
++host device and the mixing thread consumes one block per 256 samples at 48 kHz
++on the monotonic clock. Builds tests/test_audio_null_output.c with the real
++libs/audio/cellAudio.c and runs it with the variable set.
++"""
++import os
++import platform
++import shutil
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def sdl2_flags():
++    if not shutil.which('pkg-config'):
++        return None
++    r = subprocess.run(['pkg-config', '--cflags', '--libs', 'sdl2'], capture_output=True, text=True)
++    return r.stdout.split() if r.returncode == 0 else None
++
++
++def main():
++    if os.name == 'nt':
++        print('SKIP: the fixture is POSIX; run on macOS/Linux')
++        return 0
++    sdl = sdl2_flags()
++    if sdl is None:
++        print('SKIP: SDL2 not found by pkg-config')
++        return 0
++    with tempfile.TemporaryDirectory(prefix='audio-null-') as tmp:
++        exe = Path(tmp) / 'test_audio_null_output'
++        link = ['-Wl,-undefined,dynamic_lookup'] if platform.system() == 'Darwin' else ['-Wl,--unresolved-symbols=ignore-all']
++        r = subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-w',
++                            '-I' + str(ROOT / 'include'), '-I' + str(ROOT / 'runtime'),
++                            '-I' + str(ROOT / 'libs'),
++                            str(ROOT / 'tests/test_audio_null_output.c'),
++                            str(ROOT / 'libs/audio/cellAudio.c'), *sdl, '-lpthread',
++                            *link, '-o', str(exe)],
++                           capture_output=True, text=True)
++        if r.returncode:
++            print(r.stdout + r.stderr)
++            print('FAIL: fixture did not build')
++            return 1
++        env = {k: v for k, v in os.environ.items() if k not in ('SDL_AUDIODRIVER', 'PS3_NO_AUDIO')}
++        env['PS3_AUDIO_OUT'] = 'null'
++        r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60, env=env)
++        out = r.stdout + r.stderr
++        sys.stdout.write(out)
++        if r.returncode == 0 and 'host output: null' not in out:
++            print('FAIL: Init did not log the null host output')
++            return 1
++        return r.returncode
++
++
++if __name__ == '__main__':
++    sys.exit(main())

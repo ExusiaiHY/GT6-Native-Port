@@ -1,0 +1,1204 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] perf: per-present frame times, a per-thread CPU/GPU ledger
+ and timed pause events; host threads named on macOS
+
+Upstream: not yet submitted; written to be upstreamed (generic, no title names
+in the code paths)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0085)
+
+What:
+- include/ps3emu/ps3_perf.h (header-only, weak-shared like ps3_ftrace.h).
+  PS3RECOMP_FRAME_TIMES=<path>: one 32-byte record per present (present
+  index as the frame series counts it, guest flip index, host ns at
+  submission, host ns when the drawable was shown or 0), stored into a ring
+  by the present thread and written by a writer thread every 100 ms and at
+  exit: no file write on the present path.
+- PS3RECOMP_PERF=1: every PS3RECOMP_PERF_EVERY_MS (5000) a "[perf]" ledger
+  line: CPU ms per host thread from Mach thread_info, grouped by thread name
+  (guest PPU, SPU workers, FIFO walker, Metal encode, main, other), the
+  walker's time split as busy / waiting for put / waiting at a park or
+  ACQUIRE / waiting for the GPU, GPU busy (command buffers' GPUEndTime -
+  GPUStartTime), GPU waits by reason, pipelines built and their ms; and a
+  "[perf] threads" line with each busy thread. Timed event lines, stamped on
+  the frame-time clock: a pipeline build over 2 ms (shader translate,
+  library, pipeline), a park or blocked ACQUIRE standing over 50 ms, a GPU
+  wait over 5 ms, a file read over 20 ms (sys_fs and cellFs), an interpreted
+  SPU job or policy run over 5 ms.
+- ps3_thread_name names the calling thread on macOS too (pthread_setname_np),
+  so the ledger can group threads (it did nothing off Windows).
+Both switches are off by default; off, each hook is one load and a branch.
+
+Test: libs/video/tests/test_perf_ledger.c (tools/test_perf_ledger.py):
+frame_times_record_per_present, frame_times_buffered_not_written_on_present_thread
+(a fake writer counts calls from the present thread: 0),
+perf_ledger_groups_threads_by_name, pipeline_build_event_over_threshold_only,
+park_wait_event_over_50ms.
+
+--- a/include/ps3emu/thread_name.h
++++ b/include/ps3emu/thread_name.h
+@@ -3,10 +3,12 @@
+  * "audio mix", ...), so a debugger, a profiler or a per-thread CPU table can
+  * tell the guest's PPU and SPU threads and the runtime's own threads apart.
+  *
+- * Windows only for now: SetThreadDescription (Windows 10 1607 and later) is
+- * looked up at run time, so older systems just skip it. Elsewhere it does
+- * nothing; pthread_setname_np needs _GNU_SOURCE on glibc before the first
+- * pthread.h, which a header included this late cannot promise.
++ * Windows: SetThreadDescription (Windows 10 1607 and later) is looked up at
++ * run time, so older systems just skip it. macOS: pthread_setname_np, which
++ * names the calling thread (a per-thread CPU ledger groups threads by these
++ * names, ps3_perf.h). Elsewhere it does nothing; pthread_setname_np needs
++ * _GNU_SOURCE on glibc before the first pthread.h, which a header included
++ * this late cannot promise.
+  */
+ #ifndef PS3EMU_THREAD_NAME_H
+ #define PS3EMU_THREAD_NAME_H
+@@ -39,6 +41,18 @@
+     w[i] = 0;
+     set_desc(GetCurrentThread(), w);
+ }
++#elif defined(__APPLE__)
++#include <pthread.h>
++
++static inline void ps3_thread_name(const char* fmt, ...)
++{
++    char s[64];
++    va_list ap;
++    va_start(ap, fmt);
++    vsnprintf(s, sizeof s, fmt, ap);
++    va_end(ap);
++    pthread_setname_np(s);
++}
+ #else
+ static inline void ps3_thread_name(const char* fmt, ...) { (void)fmt; }
+ #endif
+--- a/libs/video/rsx_metal_backend.m
++++ b/libs/video/rsx_metal_backend.m
+@@ -74,6 +74,7 @@
+ #include "rsx_shader_msl.h"
+ #include "rsx_texture_layout.h"
+ #include "../../include/ps3emu/ps3_ftrace.h"   /* PS3_FTRACE: encode / GPU wait / readback spans */
++#include "../../include/ps3emu/ps3_perf.h"     /* PS3RECOMP_FRAME_TIMES, PS3RECOMP_PERF */
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -110,6 +111,12 @@
+ static u32                 s_host_w, s_host_h, s_host_gen;
+ static dispatch_source_t   s_host_watch;          /* the launcher's exit */
+ 
++/* Presents counted as the frame series counts them (one per
++ * eng_series_present), so a frame-time record's index is draw_stats' line. */
++static uint64_t s_perf_presents;
++/* The guest flip count a present belongs to; the GCM module's, when linked. */
++__attribute__((weak)) u32 cellGcm_flip_request_count(void) { return 0; }
++
+ /* Each initialization owns its counters. A drawable callback retained by the
+  * compositor can outlive shutdown without writing into a later session. */
+ #if !TARGET_OS_IPHONE
+@@ -142,6 +149,15 @@
+ 
+ static void fps_track_drawable(id<CAMetalDrawable> drawable)
+ {
++    if (drawable && ps3_perf_frames_on()) {
++        /* This present will be the next one the series counts. */
++        const uint64_t idx = s_perf_presents + 1;
++        g_ps3_perf.presented_expected = 1;
++        [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
++            const CFTimeInterval t = shown.presentedTime;
++            if (t > 0) ps3_perf_presented(idx, (uint64_t)(t * 1e9));
++        }];
++    }
+     MetalFrameRateSession *session=fps_session();
+     if (!session || !drawable) return;
+     [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+@@ -3414,6 +3430,10 @@
+ 
+ /* ---- pipelines ----------------------------------------------------------- */
+ 
++/* PS3RECOMP_PERF: a pipeline build's time, split as shader translation
++ * (HLSL -> SPIR-V -> MSL), Metal library compile and pipeline state. */
++static uint64_t s_perf_translate_ns, s_perf_library_ns;
++
+ static id<MTLFunction> eng_function(const char* hlsl, int stage,
+                                     const char* what)
+ {
+@@ -3432,14 +3452,19 @@
+     char name[64];
+     snprintf(name, sizeof name, "%s_%016llx.hlsl", what, (unsigned long long)hash);
+     dump_shader(name, hlsl);
++    const uint64_t pf0 = ps3_perf_ledger_on() ? ps3_perf_now() : 0;
+     if (rsx_hlsl_to_msl(hlsl, stage, s_msl, sizeof s_msl, s_log, sizeof s_log) != 0) {
+         fprintf(stderr, "[rsx engine/metal] %s %016llx: %s\n", what,
+                 (unsigned long long)hash, s_log);
++        if (pf0) s_perf_translate_ns += ps3_perf_now() - pf0;
+     } else {
++        const uint64_t pf1 = pf0 ? ps3_perf_now() : 0;
++        if (pf0) s_perf_translate_ns += pf1 - pf0;
+         snprintf(name, sizeof name, "%s_%016llx.msl", what, (unsigned long long)hash);
+         dump_shader(name, s_msl);
+         snprintf(name, sizeof name, "%s %016llx", what, (unsigned long long)hash);
+         fn = compile_guest_function(s_msl, name);
++        if (pf0) s_perf_library_ns += ps3_perf_now() - pf1;
+     }
+     s_eng_func[s_eng_func_count].hash = hash;
+     s_eng_func[s_eng_func_count].fn   = fn;
+@@ -3464,6 +3489,7 @@
+                     (u32)ENG_MAX_PIPES);
+         return 0;
+     }
++    s_perf_translate_ns = s_perf_library_ns = 0;
+     id<MTLFunction> vs = eng_function(vs_hlsl, RSX_SHADER_STAGE_VERTEX, "vp");
+     if (!vs) return 0;
+     id<MTLFunction> fs = eng_function(ps_hlsl, RSX_SHADER_STAGE_FRAGMENT, "fp");
+@@ -3541,8 +3567,10 @@
+     }
+ 
+     NSError* err = nil;
++    const uint64_t pf_p0 = ps3_perf_ledger_on() ? ps3_perf_now() : 0;
+     id<MTLRenderPipelineState> pso =
+         [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
++    if (pf_p0) ps3_perf_pipeline(s_perf_translate_ns, s_perf_library_ns, ps3_perf_now() - pf_p0);
+     if (!pso) {
+         fprintf(stderr, "[rsx engine/metal] pipeline state failed: %s\n",
+                 [[err localizedDescription] UTF8String]);
+@@ -4416,6 +4444,7 @@
+  * waiting on every frame is the one pattern where a driver cannot hide its
+  * encoding work. */
+ static id<MTLTexture> s_eng_crop_from;   /* present_rect's source, for one commit */
++static uint64_t s_perf_submit_ns;        /* when the last present was committed */
+ static id<MTLTexture> s_eng_crop_tex;    /* the presented rectangle, reused while its size holds */
+ 
+ static void eng_encode_and_commit(id<MTLTexture> present_dst)
+@@ -4430,7 +4459,9 @@
+         const u32 host_gen = s_host_gen;
+         const int windowed_present = (present_dst && !s_headless);
+         { const uint64_t w0 = PS3_FT_ON() ? ps3_ft_now() : 0;
++          const uint64_t p0 = (windowed_present && ps3_perf_ledger_on()) ? ps3_perf_now() : 0;
+           if (windowed_present) dispatch_semaphore_wait(s_inflight, DISPATCH_TIME_FOREVER);
++          if (p0) ps3_perf_gpu_wait("inflight", ps3_perf_now() - p0, 1);
+           if (w0 && windowed_present) { const uint64_t w1 = ps3_ft_now();
+               if (w1 - w0 >= ps3_ft_min_ns()) ps3_ft_span(PS3_FT_GPU_WAIT, 0, 2, 0, w0, w1); } }
+         if (present_dst) {
+@@ -4463,7 +4494,9 @@
+         }
+         const uint64_t ft_e0 = PS3_FT_ON() ? ps3_ft_now() : 0;
+         const u32 ft_nrec = s_eng_rec_count;
++        const uint64_t pf_e0 = ps3_perf_ledger_on() ? ps3_perf_now() : 0;
+         eng_encode_records(cb, stage);
++        if (pf_e0) ps3_perf_encode(ps3_perf_now() - pf_e0);
+         /* present_rect: the display buffer's rectangle of the surface, copied
+          * after every draw recorded for the frame, is what is presented. */
+         if (crop_from && present_dst) {
+@@ -4480,9 +4513,15 @@
+         if (present_dst && dst) eng_blit_to_display(cb, present_dst, dst);
+         if (drawable) { fps_track_drawable(drawable); [cb presentDrawable:drawable]; }
+         if (ft_e0) ps3_ft_span(PS3_FT_GPU_ENCODE, 0, present_dst ? 1u : 0u, ft_nrec, ft_e0, ps3_ft_now());
++        if (present_dst) s_perf_submit_ns = ps3_perf_on() ? ps3_perf_now() : 0;
+         if (windowed_present) {
+             dispatch_semaphore_t sem = s_inflight;
++            const int perf_busy = ps3_perf_ledger_on();
+             [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++                if (perf_busy) {
++                    const double g = [done GPUEndTime] - [done GPUStartTime];
++                    if (g > 0) ps3_perf_gpu_busy((uint64_t)(g * 1e9));
++                }
+                 if (host_slot >= 0)
+                     host_frame_done(host_slot, host_gen,
+                                     [done status] == MTLCommandBufferStatusCompleted);
+@@ -4494,7 +4533,16 @@
+             const uint64_t ft_w0 = PS3_FT_ON() ? ps3_ft_now() : 0;
+             eng_stage_hand_off(cb, stage);
+             [cb commit];
++            const uint64_t pf_w0 = ps3_perf_ledger_on() ? ps3_perf_now() : 0;
+             [cb waitUntilCompleted];
++            if (pf_w0) {
++                static const char* const why[] = { "vertex-ring", "guest-reference", "shutdown" };
++                ps3_perf_gpu_wait(present_dst ? "present"
++                                  : s_ft_flush_reason < 3 ? why[s_ft_flush_reason] : "flush",
++                                  ps3_perf_now() - pf_w0, 1);
++                const double g = [cb GPUEndTime] - [cb GPUStartTime];
++                if (g > 0) ps3_perf_gpu_busy((uint64_t)(g * 1e9));
++            }
+             if (ft_w0) {
+                 const uint64_t w1 = ps3_ft_now();
+                 ps3_ft_span(PS3_FT_GPU_WAIT, 0, present_dst ? 1u : 0u,
+@@ -4606,6 +4654,12 @@
+ static void eng_series_present(id<MTLTexture> src)
+ {
+     eng_memory_log();
++    ++s_perf_presents;
++    if (ps3_perf_on()) {
++        ps3_perf_present(s_perf_presents, cellGcm_flip_request_count(),
++                         s_perf_submit_ns ? s_perf_submit_ns : ps3_perf_now());
++        s_perf_submit_ns = 0;
++    }
+     if (!s_series_ready) { rsx_fs_init_from_env(&s_series); s_series_ready = 1; }
+     if (!s_series.dir[0] && !s_series.stats) return;
+     u32 draws = 0, clears = 0;
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -18,6 +18,7 @@
+ #include "rsx_commands.h"                    /* rsx_state, rsx_process_command_buffer */
+ #include "../../include/ps3emu/guest_call.h" /* g_ps3_guest_caller for direct handler dispatch */
+ #include "../../include/ps3emu/ps3_ftrace.h"  /* PS3_FTRACE timeline */
++#include "../../include/ps3emu/ps3_perf.h"    /* PS3RECOMP_PERF: walker time, park waits */
+ 
+ /* Guest EA of the GCM context (begin/end/current/callback) the title writes its
+  * command stream into; recorded by cellGcmSetupContext, drained by the RSX. */
+@@ -1041,6 +1042,7 @@
+                 s_acq_giveups);
+ }
+ static int s_park_pass = 0;           /* this drain stopped on a self-JUMP park */
++static int s_perf_stopped = 0;        /* the last pass ended on a park or an ACQUIRE */
+ /* The park the walker is waiting on (0 = none), the `put` it saw there, and
+  * since when it has stood with that put: the jump-park grace in the walker. */
+ static u32 park_off, park_put;
+@@ -2340,8 +2342,13 @@
+     wprof_note_walker();
+     g_gcm_drain_tid = GetCurrentThreadId();
+     const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
++    const int perf = ps3_perf_ledger_on();
+     AcquireSRWLockExclusive(&s_gcm_fifo_lock);
++    if (perf) { ps3_perf_walker_begin(); s_perf_stopped = 0; }
+     gcm_rsx_process_fifo_unlocked();
++    /* A pass that stopped on a park or a blocked ACQUIRE: the time until a
++     * pass moves past it is a park wait (a [perf] line past 50 ms). */
++    if (perf) ps3_perf_walker_end(s_perf_stopped, s_fifo_getoff);
+     ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
+     if (ft_t0) {
+         const uint64_t t1 = ps3_ft_now();
+@@ -3186,6 +3193,7 @@
+      * ring start, and the resync dropped them: inFAMOUS 2 stopped presenting
+      * for good that way in about one New Marais run in five ("stuck-get" at a
+      * self-jump with no "jump-park" before it). */
++    s_perf_stopped = s_sema_blocked_pass || s_park_pass;   /* PS3RECOMP_PERF */
+     { static u32 last = 0xFFFFFFFFu; static int stuck = 0;
+       if (s_sema_blocked_pass || s_park_pass) {
+           stuck = 0; last = s_fifo_getoff; s_sema_blocked_pass = 0; s_park_pass = 0; }
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -19,6 +19,7 @@
+ #include "ps3emu/nid.h"      /* ps3_compute_nid */
+ #include "ps3emu/guest_call.h" /* ps3_invoke_guest: AIO completion is a guest OPD */
+ #include "sdata_decrypt.h"   /* SDATA/EDAT (NPD) decryption for cellFsSdataOpen */
++#include "ps3emu/ps3_perf.h"  /* PS3RECOMP_PERF: reads over 20 ms */
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <string.h>
+@@ -680,7 +681,9 @@
+     if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
+     fs_prefault(buf, nbytes);
+     fs_set_dir(fd, f, 1);
++    const uint64_t pf0 = ps3_perf_ledger_on() ? ps3_perf_now() : 0;
+     size_t n = fread(vm_base + buf, 1, (size_t)nbytes, f);   /* raw bytes, no swap */
++    if (pf0) ps3_perf_file_read(fd >= 0 && fd < FS_MAX ? g_fd_path[fd] : "?", ps3_perf_now() - pf0);
+     /* PS3_FSLOG_EOF=<fd>,<bytes>: report end-of-file past <bytes> on one descriptor.
+      * The intro cinematic is 28 seconds and this port renders it at a few frames
+      * a second, so it cannot be watched to its end -- truncating the stream makes
+@@ -1293,12 +1296,14 @@
+          * could land between the two, and the next cellFsRead continued from
+          * wherever the AIO stopped. Hold the stream lock across seek, read
+          * and the seek back (stdio's own calls take the same lock). */
++        const uint64_t pf0 = ps3_perf_ledger_on() ? ps3_perf_now() : 0;
+         HOST_LOCKFILE(f);
+         const int64_t pos = (int64_t)HOST_FTELL64(f);
+         if (HOST_FSEEK64(f, offset) == 0)
+             n = fread(vm_base + buf, 1, (size_t)size, f);
+         if (pos >= 0) HOST_FSEEK64(f, pos);
+         HOST_UNLOCKFILE(f);
++        if (pf0) ps3_perf_file_read(fd >= 0 && fd < FS_MAX ? g_fd_path[fd] : "?", ps3_perf_now() - pf0);
+         err = CELL_OK;
+     }
+     if (getenv("PS3_FSLOG"))
+--- a/runtime/syscalls/sys_fs.c
++++ b/runtime/syscalls/sys_fs.c
+@@ -5,6 +5,7 @@
+ #include "sys_fs.h"
+ #include "../../libs/filesystem/edat.h"
+ #include "../memory/vm.h"
++#include "../../include/ps3emu/ps3_perf.h"   /* PS3RECOMP_PERF: reads over 20 ms */
+ #include <string.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -512,7 +513,9 @@
+      * as a read error on every movie and never decoded a frame -- solid green
+      * video. ppu_fs.cpp fs_prefault is the same fix for cellFs. */
+     if (size) vm_commit(buf_addr, (uint32_t)size);
++    const uint64_t pf0 = ps3_perf_ledger_on() ? ps3_perf_now() : 0;
+     size_t nread = fread(buf, 1, (size_t)size, f->fp);
++    if (pf0) ps3_perf_file_read(f->path, ps3_perf_now() - pf0);
+ 
+     /* PS3_FSTRACE=<n>: every nth read, the fd and the file offset it came from.
+      *
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -14,6 +14,7 @@
+ #include <string.h>
+ #include "ps3emu/log_first.h"
+ #include "spu_interp.h"         /* spu_dispatch: the interpreter fallback for jobs */
++#include "ps3emu/ps3_perf.h"     /* PS3RECOMP_PERF: interpreted runs over 5 ms */
+ #ifdef _WIN32
+ #include <windows.h>
+ #else
+@@ -1100,18 +1101,37 @@
+         }
+     interp_img_unlock();
+     if (found) g_spu_job_interp_hook(fp, size);   /* outside the lock: the hook may log */
++}
++
++/* PS3RECOMP_PERF: an interpreted run over 5 ms is a [perf] line naming the
++ * image by its fingerprint. */
++static void spu_interp_timed(spu_context* ctx, uint32_t entry)
++{
++    const uint64_t t0 = ps3_perf_ledger_on() ? ps3_perf_now() : 0;
++    spu_dispatch(ctx, entry);
++    if (!t0) return;
++    const uint64_t ns = ps3_perf_now() - t0;
++    if (ns <= PS3_PERF_SPU_NS) return;
++    uint64_t fp = 0;
++    interp_img_lock();
++    for (unsigned k = 0; k < s_interp_img_n; k++)
++        if (s_interp_img[k].id == ctx->image_id) { fp = s_interp_img[k].fp; break; }
++    interp_img_unlock();
++    char name[40];
++    snprintf(name, sizeof name, "%s_%016llx", entry ? "policy" : "job", (unsigned long long)fp);
++    ps3_perf_spu_interp(name, ns);
+ }
+ 
+ static void spu_job_interp_entry(spu_context* ctx)
+ {
+     spu_job_interp_note(ctx->image_id);
+-    spu_dispatch(ctx, 0);       /* job binaries are loaded and entered at LS 0 */
++    spu_interp_timed(ctx, 0);       /* job binaries are loaded and entered at LS 0 */
+ }
+ 
+ void spu_policy_interp_entry(spu_context* ctx)
+ {
+     spu_job_interp_note(ctx->image_id);
+-    spu_dispatch(ctx, 0xA00);   /* policy modules are loaded and entered at LS 0xA00 */
++    spu_interp_timed(ctx, 0xA00);   /* policy modules are loaded and entered at LS 0xA00 */
+ }
+ 
+ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+--- /dev/null
++++ b/include/ps3emu/ps3_perf.h
+@@ -0,0 +1,591 @@
++/*
++ * ps3_perf -- per-present frame times and a per-thread CPU/GPU ledger.
++ *
++ * Two independent switches, both off by default:
++ *
++ * PS3RECOMP_FRAME_TIMES=<path>: one 32-byte record per present is appended
++ * to <path>, four little-endian u64s:
++ *   present index (1-based, the frame series' number), guest flip index,
++ *   host monotonic ns when the present was submitted (CLOCK_UPTIME_RAW, the
++ *   clock CACurrentMediaTime and a drawable's presentedTime count on),
++ *   host ns when the drawable was shown (0 when unknown: headless, or the
++ *   compositor never said).
++ * The present thread only stores into a ring; a writer thread flushes it
++ * every 100 ms (and at exit), so no file write happens on the present path.
++ *
++ * PS3RECOMP_PERF=1: the ledger. Every PS3RECOMP_PERF_EVERY_MS (default 5000)
++ * the writer thread prints two stderr lines:
++ *   [perf] t=<ns> dt_ms=<ms> presents=<n> cpu ppu=<ms> spu=<ms> walker=<ms>
++ *     metal=<ms> main=<ms> other=<ms> walk busy=<ms> put=<ms> park=<ms>
++ *     gpu=<ms> gpu_busy=<ms> pipelines=<n>/<ms> waits <reason>=<n>/<ms>,...
++ *   [perf] threads t=<ns> <name>#<id>=<ms> ...
++ * CPU ms per host thread come from Mach thread_info (user + system time) and
++ * are grouped by the thread's name (ps3_perf_group). "metal" is the encode
++ * time measured on the walker's thread plus Metal's own threads; "walker" is
++ * the rest of the walker thread. And timed event lines, each stamped with the
++ * same clock as the frame-time records:
++ *   [perf] t=<ns> pipeline build <ms> (shader translate <ms>, library <ms>, pipeline <ms>)   > 2 ms
++ *   [perf] t=<ns> park wait <ms> at <io offset>                                              > 50 ms
++ *   [perf] t=<ns> gpu wait <ms> <reason>                                                     > 5 ms
++ *   [perf] t=<ns> file read <ms> <path>                                                      > 20 ms
++ *   [perf] t=<ns> spu interp <image> <ms>                                                    > 5 ms
++ * t is the event's end; its start is t minus the duration.
++ *
++ * Header-only and weak-shared like ps3_ftrace.h, so the hooked files keep
++ * building on their own in self-contained tests. Off, every hook is one load
++ * and a predictable branch.
++ */
++#ifndef PS3EMU_PS3_PERF_H
++#define PS3EMU_PS3_PERF_H
++
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdarg.h>
++
++#if !defined(_WIN32)
++#include <pthread.h>
++#include <time.h>
++#include <unistd.h>
++#endif
++#if defined(__APPLE__)
++#include <mach/mach_types.h>
++#include <mach/thread_info.h>
++#include <mach/mach_init.h>
++/* Declared here rather than through <mach/mach.h>, whose vm_map.h collides
++ * with the runtime's own vm_protect (as in ps3_tprof.h). */
++#ifdef __cplusplus
++extern "C" {
++#endif
++extern kern_return_t task_threads(task_inspect_t target_task, thread_act_array_t* act_list,
++                                  mach_msg_type_number_t* act_listCnt);
++extern kern_return_t thread_info(thread_inspect_t target_act, thread_flavor_t flavor,
++                                 thread_info_t thread_info_out,
++                                 mach_msg_type_number_t* thread_info_outCnt);
++extern kern_return_t mach_port_deallocate(ipc_space_t task, mach_port_name_t name);
++extern kern_return_t vm_deallocate(vm_map_t target_task, vm_address_t address, vm_size_t size);
++#ifdef __cplusplus
++}
++#endif
++#endif
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#if defined(_MSC_VER)
++#  define PS3_PERF_SHARED __declspec(selectany)
++#else
++#  define PS3_PERF_SHARED __attribute__((weak))
++#endif
++
++enum {
++    PS3_PERF_RING     = 8192,   /* frame-time records awaiting the writer */
++    PS3_PERF_REASONS  = 16,     /* distinct GPU-wait reasons */
++    PS3_PERF_THREADS  = 512,    /* host threads remembered between ledger lines */
++    PS3_PERF_FLUSH_MS = 100,
++};
++
++/* Thresholds of the event lines (ns). */
++#define PS3_PERF_PIPELINE_NS   2000000ull
++#define PS3_PERF_PARK_NS      50000000ull
++#define PS3_PERF_GPU_WAIT_NS   5000000ull
++#define PS3_PERF_FILE_NS      20000000ull
++#define PS3_PERF_SPU_NS        5000000ull
++/* How long the writer holds a record for its presented time. */
++#define PS3_PERF_PRESENTED_WAIT_NS 500000000ull
++
++enum ps3_perf_group_id {
++    PS3_PERF_G_PPU, PS3_PERF_G_SPU, PS3_PERF_G_WALKER, PS3_PERF_G_METAL,
++    PS3_PERF_G_MAIN, PS3_PERF_G_OTHER, PS3_PERF_G_COUNT
++};
++
++typedef struct { uint64_t present, flip, submit_ns, presented_ns; } ps3_perf_frame;
++
++typedef struct {
++    ps3_perf_frame f;
++    uint64_t seq;                 /* present + 1 once f is filled (release) */
++} ps3_perf_slot;
++
++typedef struct {
++    int on;                       /* 0 unknown, 1 initialising, 2 initialised */
++    int ledger;                   /* PS3RECOMP_PERF=1 */
++    int frames;                   /* PS3RECOMP_FRAME_TIMES set */
++    int presented_expected;       /* a backend asks drawables for their presented time */
++    int thread_started;
++    uint64_t every_ns;
++    /* frame times */
++    ps3_perf_slot ring[PS3_PERF_RING];
++    uint64_t published;           /* records stored (present thread) */
++    uint64_t written;             /* records written (writer) */
++    uint64_t dropped;
++    FILE* fp;
++    /* Where records go: a test replaces it to count its callers. */
++    size_t (*write)(const void* p, size_t n, void* ctx);
++    void* write_ctx;
++    /* Where event and ledger lines go (default stderr). */
++    void (*line)(const char* s, void* ctx);
++    void* line_ctx;
++    /* ledger counters (ns unless named) */
++    uint64_t walk_busy, walk_put, walk_park, walk_gpu, encode, gpu_busy;
++    uint64_t pipelines, pipeline_ns, presents;
++    const char* reason[PS3_PERF_REASONS];
++    uint64_t reason_n[PS3_PERF_REASONS], reason_ns[PS3_PERF_REASONS];
++    /* walker state (walker thread only) */
++    uint64_t walk_last_end, walk_present_ns, walk_t0, walk_gpu0, walk_snap;
++    uint64_t walk_gpu_total, encode_total;   /* never reset: the walker's own deltas */
++    uint64_t park_since; uint32_t park_io; int parked;
++    /* ledger state (writer only) */
++    uint64_t last_ledger, prev_snapshot[16];
++    struct { uint64_t id, cpu; } prev[PS3_PERF_THREADS];
++    unsigned prev_n;
++} ps3_perf_state;
++
++PS3_PERF_SHARED ps3_perf_state g_ps3_perf = { 0 };
++
++static inline uint64_t ps3_perf_now(void)
++{
++#if defined(__APPLE__)
++    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++#elif defined(_WIN32)
++    return 0;
++#else
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++#endif
++}
++
++#define PS3_PERF_ADD(field, v) __atomic_fetch_add(&g_ps3_perf.field, (uint64_t)(v), __ATOMIC_RELAXED)
++
++static inline void ps3_perf_emit(const char* fmt, ...)
++{
++    char s[1024];
++    va_list ap;
++    va_start(ap, fmt);
++    vsnprintf(s, sizeof s, fmt, ap);
++    va_end(ap);
++    if (g_ps3_perf.line) g_ps3_perf.line(s, g_ps3_perf.line_ctx);
++    else fprintf(stderr, "%s\n", s);
++}
++
++/* Which group a host thread's name puts it in. The runtime names its threads
++ * with ps3_thread_name: "ppu <guest name>", "spu <group>:<n>", "spu-hle ...",
++ * "raw spu", "spu job", "spurs ..."; the walker's thread is "rsx frame clock"
++ * (a port names it); Metal's are "com.Metal..." / "com.apple.Metal...". */
++static inline int ps3_perf_group(const char* name)
++{
++    if (!name || !*name) return PS3_PERF_G_OTHER;
++    if (!strncmp(name, "ppu ", 4)) return PS3_PERF_G_PPU;
++    if (!strncmp(name, "spu", 3) || !strncmp(name, "raw spu", 7)) return PS3_PERF_G_SPU;
++    if (strstr(name, "frame clock") || strstr(name, "fifo walker")) return PS3_PERF_G_WALKER;
++    if (strstr(name, "Metal") || strstr(name, "metal")) return PS3_PERF_G_METAL;
++    if (!strcmp(name, "main") || !strncmp(name, "main ", 5) || strstr(name, "harness"))
++        return PS3_PERF_G_MAIN;
++    return PS3_PERF_G_OTHER;
++}
++
++static inline const char* ps3_perf_group_name(int g)
++{
++    static const char* const n[PS3_PERF_G_COUNT] = { "ppu", "spu", "walker", "metal", "main", "other" };
++    return g >= 0 && g < PS3_PERF_G_COUNT ? n[g] : "other";
++}
++
++static inline void ps3_perf_flush_frames(uint64_t now, int final);
++static inline void ps3_perf_ledger_line(uint64_t now);
++
++static inline size_t ps3_perf_fwrite(const void* p, size_t n, void* ctx)
++{
++    FILE* f = (FILE*)ctx;
++    if (!f) return 0;
++    const size_t w = fwrite(p, 1, n, f);
++    return w;
++}
++
++static inline void ps3_perf_exit(void)
++{
++    ps3_perf_flush_frames(ps3_perf_now(), 1);
++    if (g_ps3_perf.fp) fflush(g_ps3_perf.fp);
++}
++
++/* One pass of the writer: flush records, and the ledger when due. Called by
++ * the writer thread and by tests. */
++static inline void ps3_perf_tick(uint64_t now)
++{
++    ps3_perf_state* s = &g_ps3_perf;
++    if (s->frames) ps3_perf_flush_frames(now, 0);
++    if (s->ledger) {
++        if (!s->last_ledger) s->last_ledger = now;
++        else if (now - s->last_ledger >= s->every_ns) ps3_perf_ledger_line(now);
++    }
++}
++
++#if !defined(_WIN32)
++static inline void* ps3_perf_thread(void* arg)
++{
++    (void)arg;
++#if defined(__APPLE__)
++    pthread_setname_np("perf writer");
++#endif
++    struct timespec d = { 0, PS3_PERF_FLUSH_MS * 1000000L };
++    for (;;) {
++        nanosleep(&d, NULL);
++        ps3_perf_tick(ps3_perf_now());
++    }
++    return NULL;
++}
++#endif
++
++/* Reads the environment once. PS3_PERF_NO_THREAD=1 (tests) keeps the writer
++ * thread from starting; ps3_perf_tick then runs only when called. */
++static inline int ps3_perf_init(void)
++{
++    ps3_perf_state* s = &g_ps3_perf;
++    int expect = 0;
++    if (!__atomic_compare_exchange_n(&s->on, &expect, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++        while (__atomic_load_n(&s->on, __ATOMIC_ACQUIRE) == 1) {}
++        return s->ledger || s->frames;
++    }
++    const char* l = getenv("PS3RECOMP_PERF");
++    s->ledger = l && !strcmp(l, "1");
++    const char* ev = getenv("PS3RECOMP_PERF_EVERY_MS");
++    s->every_ns = (ev && atoi(ev) > 0 ? (uint64_t)atoi(ev) : 5000ull) * 1000000ull;
++    const char* ft = getenv("PS3RECOMP_FRAME_TIMES");
++    if (ft && *ft && !s->write) {
++        s->fp = fopen(ft, "ab");
++        if (!s->fp) fprintf(stderr, "[perf] cannot open %s for frame times\n", ft);
++        else { s->write = ps3_perf_fwrite; s->write_ctx = s->fp; }
++    }
++    s->frames = s->write != NULL;
++    if (s->ledger || s->frames) {
++        atexit(ps3_perf_exit);
++        const char* nt = getenv("PS3_PERF_NO_THREAD");
++#if !defined(_WIN32)
++        if (!(nt && *nt == '1')) {
++            pthread_t t;
++            if (pthread_create(&t, NULL, ps3_perf_thread, NULL) == 0) {
++                pthread_detach(t);
++                s->thread_started = 1;
++            }
++        }
++#else
++        (void)nt;
++#endif
++        fprintf(stderr, "[perf] ledger %s, frame times %s\n", s->ledger ? "on" : "off",
++                s->frames ? ft ? ft : "(test writer)" : "off");
++    }
++    __atomic_store_n(&s->on, 2, __ATOMIC_RELEASE);
++    return s->ledger || s->frames;
++}
++
++static inline int ps3_perf_ledger_on(void)
++{
++    if (__builtin_expect(__atomic_load_n(&g_ps3_perf.on, __ATOMIC_ACQUIRE) != 2, 0)) ps3_perf_init();
++    return g_ps3_perf.ledger;
++}
++static inline int ps3_perf_frames_on(void)
++{
++    if (__builtin_expect(__atomic_load_n(&g_ps3_perf.on, __ATOMIC_ACQUIRE) != 2, 0)) ps3_perf_init();
++    return g_ps3_perf.frames;
++}
++/* Either: the guard for hooks that time something. */
++static inline int ps3_perf_on(void)
++{
++    if (__builtin_expect(__atomic_load_n(&g_ps3_perf.on, __ATOMIC_ACQUIRE) != 2, 0)) ps3_perf_init();
++    return g_ps3_perf.ledger | g_ps3_perf.frames;
++}
++
++/* ---- frame times -------------------------------------------------------- */
++
++/* The present thread: store the record; nothing is written here. */
++static inline void ps3_perf_present(uint64_t present, uint64_t flip, uint64_t submit_ns)
++{
++    ps3_perf_state* s = &g_ps3_perf;
++    if (s->ledger) PS3_PERF_ADD(presents, 1);
++    if (!s->frames || !present) return;
++    const uint64_t pub = __atomic_load_n(&s->published, __ATOMIC_RELAXED);
++    if (pub - __atomic_load_n(&s->written, __ATOMIC_ACQUIRE) >= PS3_PERF_RING) {
++        PS3_PERF_ADD(dropped, 1);
++        return;
++    }
++    ps3_perf_slot* sl = &s->ring[pub % PS3_PERF_RING];
++    sl->f.present = present; sl->f.flip = flip; sl->f.submit_ns = submit_ns;
++    __atomic_store_n(&sl->f.presented_ns, 0, __ATOMIC_RELAXED);
++    __atomic_store_n(&sl->seq, present + 1, __ATOMIC_RELEASE);
++    __atomic_store_n(&s->published, pub + 1, __ATOMIC_RELEASE);
++}
++
++/* A drawable's presented handler (any thread): the time it was shown. */
++static inline void ps3_perf_presented(uint64_t present, uint64_t presented_ns)
++{
++    ps3_perf_state* s = &g_ps3_perf;
++    if (!s->frames || !present) return;
++    for (uint64_t k = __atomic_load_n(&s->published, __ATOMIC_ACQUIRE), n = 0; k > 0 && n < 64; k--, n++) {
++        ps3_perf_slot* sl = &s->ring[(k - 1) % PS3_PERF_RING];
++        if (__atomic_load_n(&sl->seq, __ATOMIC_ACQUIRE) == present + 1) {
++            __atomic_store_n(&sl->f.presented_ns, presented_ns, __ATOMIC_RELEASE);
++            return;
++        }
++    }
++}
++
++/* The writer: records in order; one still waiting for its presented time is
++ * held up to PS3_PERF_PRESENTED_WAIT_NS when a backend reports those. */
++static inline void ps3_perf_flush_frames(uint64_t now, int final)
++{
++    ps3_perf_state* s = &g_ps3_perf;
++    if (!s->write) return;
++    ps3_perf_frame batch[256];
++    unsigned n = 0;
++    uint64_t w = __atomic_load_n(&s->written, __ATOMIC_RELAXED);
++    const uint64_t pub = __atomic_load_n(&s->published, __ATOMIC_ACQUIRE);
++    while (w < pub) {
++        ps3_perf_slot* sl = &s->ring[w % PS3_PERF_RING];
++        ps3_perf_frame f = sl->f;
++        f.presented_ns = __atomic_load_n(&sl->f.presented_ns, __ATOMIC_ACQUIRE);
++        if (!final && s->presented_expected && !f.presented_ns &&
++            now - f.submit_ns < PS3_PERF_PRESENTED_WAIT_NS)
++            break;
++        batch[n++] = f;
++        w++;
++        if (n == 256) {
++            s->write(batch, sizeof batch, s->write_ctx);
++            n = 0;
++            __atomic_store_n(&s->written, w, __ATOMIC_RELEASE);
++        }
++    }
++    if (n) s->write(batch, n * sizeof batch[0], s->write_ctx);
++    __atomic_store_n(&s->written, w, __ATOMIC_RELEASE);
++    if (s->fp) fflush(s->fp);
++}
++
++/* ---- events and counters ------------------------------------------------ */
++
++static inline void ps3_perf_pipeline(uint64_t translate_ns, uint64_t library_ns, uint64_t pipeline_ns)
++{
++    if (!g_ps3_perf.ledger) return;
++    const uint64_t t = translate_ns + library_ns + pipeline_ns;
++    PS3_PERF_ADD(pipelines, 1);
++    PS3_PERF_ADD(pipeline_ns, t);
++    if (t > PS3_PERF_PIPELINE_NS)
++        ps3_perf_emit("[perf] t=%llu pipeline build %.2f (shader translate %.2f, library %.2f, pipeline %.2f)",
++                      (unsigned long long)ps3_perf_now(), t / 1e6, translate_ns / 1e6,
++                      library_ns / 1e6, pipeline_ns / 1e6);
++}
++
++/* A wait for the GPU; reason is a string literal. The walker's thread passes
++ * walker = 1 so the ledger can split its time. */
++static inline void ps3_perf_gpu_wait(const char* reason, uint64_t ns, int walker)
++{
++    ps3_perf_state* s = &g_ps3_perf;
++    if (!s->ledger) return;
++    if (walker) { PS3_PERF_ADD(walk_gpu, ns); PS3_PERF_ADD(walk_gpu_total, ns); }
++    for (unsigned i = 0; i < PS3_PERF_REASONS; i++) {
++        const char* r = __atomic_load_n(&s->reason[i], __ATOMIC_ACQUIRE);
++        if (!r) {
++            const char* none = NULL;
++            if (!__atomic_compare_exchange_n(&s->reason[i], &none, reason, 0,
++                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++                r = none;
++            else r = reason;
++        }
++        if (r == reason || !strcmp(r, reason)) {
++            PS3_PERF_ADD(reason_n[i], 1);
++            PS3_PERF_ADD(reason_ns[i], ns);
++            break;
++        }
++    }
++    if (ns > PS3_PERF_GPU_WAIT_NS)
++        ps3_perf_emit("[perf] t=%llu gpu wait %.2f %s", (unsigned long long)ps3_perf_now(),
++                      ns / 1e6, reason);
++}
++
++static inline void ps3_perf_gpu_busy(uint64_t ns)
++{
++    if (g_ps3_perf.ledger) PS3_PERF_ADD(gpu_busy, ns);
++}
++
++static inline void ps3_perf_encode(uint64_t ns)
++{
++    if (g_ps3_perf.ledger) { PS3_PERF_ADD(encode, ns); PS3_PERF_ADD(encode_total, ns); }
++}
++
++static inline void ps3_perf_file_read(const char* path, uint64_t ns)
++{
++    if (g_ps3_perf.ledger && ns > PS3_PERF_FILE_NS)
++        ps3_perf_emit("[perf] t=%llu file read %.2f %s", (unsigned long long)ps3_perf_now(),
++                      ns / 1e6, path && *path ? path : "?");
++}
++
++static inline void ps3_perf_spu_interp(const char* image, uint64_t ns)
++{
++    if (g_ps3_perf.ledger && ns > PS3_PERF_SPU_NS)
++        ps3_perf_emit("[perf] t=%llu spu interp %s %.2f", (unsigned long long)ps3_perf_now(),
++                      image && *image ? image : "?", ns / 1e6);
++}
++
++/* The walker's time between its drain passes. A present made in between is
++ * passed to ps3_perf_walker_present so it is not counted as waiting. */
++static inline void ps3_perf_walker_present(uint64_t ns)
++{
++    if (g_ps3_perf.ledger) g_ps3_perf.walk_present_ns += ns;
++}
++
++/* One drain pass on the walker's thread, from t0 to t1. stopped is 1 when it
++ * ended on a park (a self-JUMP) or a blocked semaphore ACQUIRE at io offset
++ * io; then the time until a pass moves past it is a park wait (a line when it
++ * passes 50 ms). Otherwise the time until the next pass is a wait for put. */
++static inline void ps3_perf_walker_pass(uint64_t t0, uint64_t t1, uint64_t gpu_in_pass,
++                                        int stopped, uint32_t io)
++{
++    ps3_perf_state* s = &g_ps3_perf;
++    if (!s->ledger) return;
++    uint64_t busy = t1 - t0;
++    busy = busy > gpu_in_pass ? busy - gpu_in_pass : 0;
++    PS3_PERF_ADD(walk_busy, busy);
++    if (s->walk_last_end && t0 > s->walk_last_end) {
++        uint64_t gap = t0 - s->walk_last_end;
++        gap = gap > s->walk_present_ns ? gap - s->walk_present_ns : 0;
++        if (s->parked) PS3_PERF_ADD(walk_park, gap);
++        else PS3_PERF_ADD(walk_put, gap);
++    }
++    s->walk_present_ns = 0;
++    s->walk_last_end = t1;
++    if (s->parked && (!stopped || io != s->park_io)) {
++        const uint64_t waited = t0 - s->park_since;
++        if (waited > PS3_PERF_PARK_NS)
++            ps3_perf_emit("[perf] t=%llu park wait %.2f at 0x%X", (unsigned long long)t0,
++                          waited / 1e6, s->park_io);
++        s->parked = 0;
++    }
++    if (stopped && !s->parked) { s->parked = 1; s->park_io = io; s->park_since = t1; }
++}
++
++/* The walker's drain function brackets each pass with these two. The GPU
++ * waits and encodes its thread made since the last pass (presents) are not
++ * a wait for put; those inside the pass are not walker work. */
++static inline void ps3_perf_walker_begin(void)
++{
++    ps3_perf_state* s = &g_ps3_perf;
++    if (!s->ledger) return;
++    s->walk_t0 = ps3_perf_now();
++    const uint64_t g = __atomic_load_n(&s->walk_gpu_total, __ATOMIC_RELAXED);
++    const uint64_t tot = g + __atomic_load_n(&s->encode_total, __ATOMIC_RELAXED);
++    if (s->walk_snap) ps3_perf_walker_present(tot - s->walk_snap);
++    s->walk_gpu0 = g;
++}
++static inline void ps3_perf_walker_end(int stopped, uint32_t io)
++{
++    ps3_perf_state* s = &g_ps3_perf;
++    if (!s->ledger || !s->walk_t0) return;
++    const uint64_t g = __atomic_load_n(&s->walk_gpu_total, __ATOMIC_RELAXED);
++    ps3_perf_walker_pass(s->walk_t0, ps3_perf_now(), g - s->walk_gpu0, stopped, io);
++    s->walk_snap = g + __atomic_load_n(&s->encode_total, __ATOMIC_RELAXED);
++    s->walk_t0 = 0;
++}
++
++/* ---- the ledger --------------------------------------------------------- */
++
++static inline uint64_t ps3_perf_take(uint64_t* p)
++{
++    return __atomic_exchange_n(p, 0, __ATOMIC_RELAXED);
++}
++
++typedef struct { char name[64]; uint64_t id, cpu_ns; } ps3_perf_thread_cpu;
++
++/* Every thread of this process with its CPU ns so far; returns the count.
++ * Tests may replace it. */
++static inline unsigned ps3_perf_threads_default(ps3_perf_thread_cpu* out, unsigned max)
++{
++    unsigned n = 0;
++#if defined(__APPLE__)
++    thread_act_array_t list;
++    mach_msg_type_number_t count = 0;
++    if (task_threads(mach_task_self(), &list, &count) != KERN_SUCCESS) return 0;
++    for (mach_msg_type_number_t i = 0; i < count; i++) {
++        if (n < max) {
++            thread_extended_info_data_t ext;
++            mach_msg_type_number_t c = THREAD_EXTENDED_INFO_COUNT;
++            thread_identifier_info_data_t idi;
++            mach_msg_type_number_t ci = THREAD_IDENTIFIER_INFO_COUNT;
++            if (thread_info(list[i], THREAD_EXTENDED_INFO, (thread_info_t)&ext, &c) == KERN_SUCCESS &&
++                thread_info(list[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&idi, &ci) == KERN_SUCCESS) {
++                snprintf(out[n].name, sizeof out[n].name, "%s", ext.pth_name);
++                out[n].id = idi.thread_id;
++                out[n].cpu_ns = ext.pth_user_time + ext.pth_system_time;
++                n++;
++            }
++        }
++        mach_port_deallocate(mach_task_self(), list[i]);
++    }
++    vm_deallocate(mach_task_self(), (vm_address_t)list, count * sizeof(thread_act_t));
++#else
++    (void)out; (void)max;
++#endif
++    return n;
++}
++
++PS3_PERF_SHARED unsigned (*g_ps3_perf_threads)(ps3_perf_thread_cpu*, unsigned) = 0;
++
++static inline void ps3_perf_ledger_line(uint64_t now)
++{
++    ps3_perf_state* s = &g_ps3_perf;
++    const double dt = (now - s->last_ledger) / 1e6;
++    s->last_ledger = now;
++    static ps3_perf_thread_cpu th[PS3_PERF_THREADS];
++    const unsigned n = (g_ps3_perf_threads ? g_ps3_perf_threads : ps3_perf_threads_default)(th, PS3_PERF_THREADS);
++    double grp[PS3_PERF_G_COUNT] = { 0 };
++    char tl[4096]; size_t tp = 0;
++    tl[0] = 0;
++    struct { uint64_t id, cpu; } next[PS3_PERF_THREADS];
++    for (unsigned i = 0; i < n; i++) {
++        uint64_t before = 0;
++        for (unsigned k = 0; k < s->prev_n; k++)
++            if (s->prev[k].id == th[i].id) { before = s->prev[k].cpu; break; }
++        const double ms = th[i].cpu_ns > before ? (th[i].cpu_ns - before) / 1e6 : 0;
++        next[i].id = th[i].id; next[i].cpu = th[i].cpu_ns;
++        grp[ps3_perf_group(th[i].name)] += ms;
++        if (ms >= 1.0 && tp < sizeof tl - 100) {
++            char nm[64]; unsigned j = 0;
++            for (; th[i].name[j] && j < sizeof nm - 1; j++)
++                nm[j] = (th[i].name[j] == ' ' || th[i].name[j] == '=') ? '_' : th[i].name[j];
++            nm[j] = 0;
++            tp += (size_t)snprintf(tl + tp, sizeof tl - tp, " %s#%llu=%.1f", j ? nm : "unnamed",
++                                   (unsigned long long)th[i].id, ms);
++        }
++    }
++    memcpy(s->prev, next, n * sizeof next[0]);
++    s->prev_n = n;
++    /* The walker's thread also encodes: that share is Metal's. */
++    const double enc = ps3_perf_take(&s->encode) / 1e6;
++    const double moved = enc < grp[PS3_PERF_G_WALKER] ? enc : grp[PS3_PERF_G_WALKER];
++    grp[PS3_PERF_G_WALKER] -= moved;
++    grp[PS3_PERF_G_METAL] += moved;
++    char wl[1024]; size_t wp = 0; wl[0] = 0;
++    for (unsigned i = 0; i < PS3_PERF_REASONS; i++) {
++        const char* r = __atomic_load_n(&s->reason[i], __ATOMIC_ACQUIRE);
++        if (!r) break;
++        const uint64_t c = ps3_perf_take(&s->reason_n[i]), ns = ps3_perf_take(&s->reason_ns[i]);
++        if (c && wp < sizeof wl - 80)
++            wp += (size_t)snprintf(wl + wp, sizeof wl - wp, "%s%s=%llu/%.1f", wp ? "," : "", r,
++                                   (unsigned long long)c, ns / 1e6);
++    }
++    const uint64_t pipes = ps3_perf_take(&s->pipelines);
++    ps3_perf_emit("[perf] t=%llu dt_ms=%.1f presents=%llu cpu ppu=%.1f spu=%.1f walker=%.1f "
++                  "metal=%.1f main=%.1f other=%.1f walk busy=%.1f put=%.1f park=%.1f gpu=%.1f "
++                  "gpu_busy=%.1f pipelines=%llu/%.1f waits %s",
++                  (unsigned long long)now, dt, (unsigned long long)ps3_perf_take(&s->presents),
++                  grp[0], grp[1], grp[2], grp[3], grp[4], grp[5],
++                  ps3_perf_take(&s->walk_busy) / 1e6, ps3_perf_take(&s->walk_put) / 1e6,
++                  ps3_perf_take(&s->walk_park) / 1e6, ps3_perf_take(&s->walk_gpu) / 1e6,
++                  ps3_perf_take(&s->gpu_busy) / 1e6, (unsigned long long)pipes,
++                  ps3_perf_take(&s->pipeline_ns) / 1e6, wp ? wl : "-");
++    ps3_perf_emit("[perf] threads t=%llu%s", (unsigned long long)now, tl);
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+--- /dev/null
++++ b/libs/video/tests/test_perf_ledger.c
+@@ -0,0 +1,197 @@
++/* ps3_perf.h: per-present frame-time records written off the present thread,
++ * the per-thread CPU ledger grouped by thread name, and the timed event lines
++ * (a pipeline build over 2 ms, a park standing over 50 ms).
++ *
++ * cc -std=gnu17 -I include libs/video/tests/test_perf_ledger.c -pthread -o /tmp/test_perf_ledger
++ */
++#include "ps3emu/ps3_perf.h"
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static int s_fail;
++#define CHECK(c, ...) do { if (!(c)) { s_fail = 1; printf("FAIL %s:%d: ", __FILE__, __LINE__); \
++                                       printf(__VA_ARGS__); printf("\n"); } } while (0)
++
++/* The fake writer: keeps the records and who wrote them. */
++static ps3_perf_frame s_got[64];
++static unsigned s_got_n, s_calls, s_calls_from_present;
++static pthread_t s_present_thread;
++static int s_present_thread_set;
++static size_t fake_write(const void* p, size_t n, void* ctx)
++{
++    (void)ctx;
++    s_calls++;
++    if (s_present_thread_set && pthread_equal(pthread_self(), s_present_thread)) s_calls_from_present++;
++    const ps3_perf_frame* f = (const ps3_perf_frame*)p;
++    for (size_t i = 0; i < n / sizeof *f && s_got_n < 64; i++) s_got[s_got_n++] = f[i];
++    return n;
++}
++
++/* The fake line sink. */
++static char s_lines[16][1024];
++static unsigned s_line_n;
++static void fake_line(const char* s, void* ctx)
++{
++    (void)ctx;
++    if (s_line_n < 16) snprintf(s_lines[s_line_n++], sizeof s_lines[0], "%s", s);
++}
++static void lines_reset(void) { s_line_n = 0; }
++
++/* The fake thread list for the ledger. */
++static ps3_perf_thread_cpu s_th[8];
++static unsigned s_th_n;
++static unsigned fake_threads(ps3_perf_thread_cpu* out, unsigned max)
++{
++    unsigned n = s_th_n < max ? s_th_n : max;
++    memcpy(out, s_th, n * sizeof *out);
++    return n;
++}
++
++static void test_frame_times_record_per_present(void)
++{
++    s_got_n = 0;
++    ps3_perf_present(1, 7, 1000);
++    ps3_perf_present(2, 8, 2000);
++    ps3_perf_present(3, 8, 3000);
++    CHECK(s_got_n == 0, "nothing is written by the present call (%u)", s_got_n);
++    ps3_perf_tick(5000);
++    CHECK(s_got_n == 3, "one record per present after a flush: %u", s_got_n);
++    if (s_got_n == 3) {
++        CHECK(s_got[0].present == 1 && s_got[0].flip == 7 && s_got[0].submit_ns == 1000 &&
++              s_got[0].presented_ns == 0, "first record");
++        CHECK(s_got[2].present == 3 && s_got[2].flip == 8 && s_got[2].submit_ns == 3000,
++              "third record");
++    }
++    /* A presented time reported before the flush lands in the record. */
++    s_got_n = 0;
++    ps3_perf_present(4, 9, 4000);
++    ps3_perf_presented(4, 4500);
++    ps3_perf_tick(6000);
++    CHECK(s_got_n == 1 && s_got[0].presented_ns == 4500, "presented time kept (%u, %llu)",
++          s_got_n, s_got_n ? (unsigned long long)s_got[0].presented_ns : 0ull);
++    printf("frame_times_record_per_present: %s\n", s_fail ? "FAIL" : "ok");
++}
++
++static void* present_thread(void* arg)
++{
++    (void)arg;
++    for (uint64_t k = 0; k < 40; k++) ps3_perf_present(100 + k, 50 + k, 10000 + k);
++    return NULL;
++}
++
++static void test_frame_times_buffered_not_written_on_present_thread(void)
++{
++    const int before = s_fail;
++    s_got_n = 0; s_calls = 0; s_calls_from_present = 0;
++    pthread_t t;
++    pthread_create(&t, NULL, present_thread, NULL);
++    s_present_thread = t; s_present_thread_set = 1;
++    pthread_join(t, NULL);
++    CHECK(s_calls == 0, "no write while presenting (%u)", s_calls);
++    ps3_perf_tick(20000);
++    CHECK(s_calls_from_present == 0, "writes from the present thread: %u", s_calls_from_present);
++    CHECK(s_got_n == 40, "every record written by the writer: %u", s_got_n);
++    s_present_thread_set = 0;
++    printf("frame_times_buffered_not_written_on_present_thread: %s\n", s_fail == before ? "ok" : "FAIL");
++}
++
++static void test_perf_ledger_groups_threads_by_name(void)
++{
++    const int before = s_fail;
++    CHECK(ps3_perf_group("ppu main") == PS3_PERF_G_PPU, "ppu main");
++    CHECK(ps3_perf_group("ppu render 0x1000002") == PS3_PERF_G_PPU, "ppu named");
++    CHECK(ps3_perf_group("spu job") == PS3_PERF_G_SPU, "spu job");
++    CHECK(ps3_perf_group("spu-hle grp:1") == PS3_PERF_G_SPU, "spu-hle");
++    CHECK(ps3_perf_group("raw spu") == PS3_PERF_G_SPU, "raw spu");
++    CHECK(ps3_perf_group("rsx frame clock (fifo walker)") == PS3_PERF_G_WALKER, "walker");
++    CHECK(ps3_perf_group("com.Metal.CompletionQueueDispatch") == PS3_PERF_G_METAL, "metal");
++    CHECK(ps3_perf_group("main") == PS3_PERF_G_MAIN, "main");
++    CHECK(ps3_perf_group("audio mix") == PS3_PERF_G_OTHER, "other");
++    CHECK(ps3_perf_group("") == PS3_PERF_G_OTHER, "unnamed");
++    g_ps3_perf_threads = fake_threads;
++    s_th_n = 5;
++    const char* names[5] = { "ppu main", "ppu render", "spu job", "rsx frame clock (fifo walker)", "audio mix" };
++    for (unsigned i = 0; i < 5; i++) {
++        snprintf(s_th[i].name, sizeof s_th[i].name, "%s", names[i]);
++        s_th[i].id = 10 + i; s_th[i].cpu_ns = 1000000000ull;
++    }
++    g_ps3_perf.last_ledger = 1;
++    lines_reset();
++    ps3_perf_ledger_line(2);       /* the first line sets the baseline */
++    s_th[0].cpu_ns += 20000000; s_th[1].cpu_ns += 10000000; s_th[2].cpu_ns += 15000000;
++    s_th[3].cpu_ns += 30000000; s_th[4].cpu_ns += 2000000;
++    ps3_perf_encode(12000000);     /* of the walker thread's 30 ms, 12 were encoding */
++    lines_reset();
++    ps3_perf_gpu_wait("present", 7000000, 1);    /* over 5 ms: an event line */
++    ps3_perf_gpu_wait("present", 1000000, 1);    /* under: none */
++    CHECK(s_line_n == 1 && strstr(s_lines[0], "gpu wait 7.00 present"), "gpu wait event: %s",
++          s_line_n ? s_lines[0] : "(none)");
++    ps3_perf_ledger_line(5000000002ull);
++    CHECK(s_line_n == 3, "the ledger and the threads line: %u", s_line_n);
++    const char* l = s_line_n >= 2 ? s_lines[s_line_n - 2] : "";
++    CHECK(strstr(l, "cpu ppu=30.0 spu=15.0 walker=18.0 metal=12.0 main=0.0 other=2.0") != NULL,
++          "groups: %s", l);
++    CHECK(strstr(l, "waits present=2/8.0") != NULL, "waits by reason: %s", l);
++    CHECK(strstr(l, "walk busy=0.0 put=0.0 park=0.0 gpu=8.0") != NULL, "walker gpu: %s", l);
++    const char* t = s_line_n >= 1 ? s_lines[s_line_n - 1] : "";
++    CHECK(strstr(t, "ppu_main#10=20.0") && strstr(t, "rsx_frame_clock_(fifo_walker)#13=30.0"),
++          "threads: %s", t);
++    g_ps3_perf_threads = 0;
++    printf("perf_ledger_groups_threads_by_name: %s\n", s_fail == before ? "ok" : "FAIL");
++}
++
++static void test_pipeline_build_event_over_threshold_only(void)
++{
++    const int before = s_fail;
++    lines_reset();
++    ps3_perf_pipeline(500000, 800000, 600000);       /* 1.9 ms: no line */
++    CHECK(s_line_n == 0, "a 1.9 ms build logs nothing (%u)", s_line_n);
++    ps3_perf_pipeline(1000000, 1500000, 500000);     /* 3 ms */
++    CHECK(s_line_n == 1 && strstr(s_lines[0], "pipeline build 3.00 (shader translate 1.00, library 1.50, pipeline 0.50)"),
++          "a 3 ms build logs one line: %s", s_line_n ? s_lines[0] : "(none)");
++    CHECK(g_ps3_perf.pipelines == 2, "both counted: %llu", (unsigned long long)g_ps3_perf.pipelines);
++    printf("pipeline_build_event_over_threshold_only: %s\n", s_fail == before ? "ok" : "FAIL");
++}
++
++static void test_park_wait_event_over_50ms(void)
++{
++    const int before = s_fail;
++    const uint64_t ms = 1000000;
++    g_ps3_perf.walk_last_end = 0; g_ps3_perf.parked = 0;
++    lines_reset();
++    /* A park at 0x100 standing 30 ms: no line. */
++    ps3_perf_walker_pass(1 * ms, 2 * ms, 0, 1, 0x100);
++    ps3_perf_walker_pass(20 * ms, 21 * ms, 0, 1, 0x100);
++    ps3_perf_walker_pass(32 * ms, 33 * ms, 0, 0, 0);
++    CHECK(s_line_n == 0, "30 ms park: no line (%u: %s)", s_line_n, s_line_n ? s_lines[0] : "");
++    /* A park at 0x200 standing 60 ms: one line. */
++    ps3_perf_walker_pass(40 * ms, 41 * ms, 0, 1, 0x200);
++    ps3_perf_walker_pass(70 * ms, 71 * ms, 0, 1, 0x200);
++    ps3_perf_walker_pass(101 * ms, 102 * ms, 0, 0, 0);
++    CHECK(s_line_n == 1 && strstr(s_lines[0], "park wait 60.00 at 0x200"),
++          "60 ms park: %s", s_line_n ? s_lines[0] : "(none)");
++    /* The time between passes split: parked gaps are park, others put. */
++    CHECK(g_ps3_perf.walk_park >= 18 * ms + 30 * ms + 29 * ms - 1, "park ms %llu",
++          (unsigned long long)(g_ps3_perf.walk_park / ms));
++    printf("park_wait_event_over_50ms: %s\n", s_fail == before ? "ok" : "FAIL");
++}
++
++int main(void)
++{
++    setenv("PS3RECOMP_PERF", "1", 1);
++    setenv("PS3_PERF_NO_THREAD", "1", 1);
++    unsetenv("PS3RECOMP_FRAME_TIMES");
++    g_ps3_perf.write = fake_write;
++    g_ps3_perf.line = fake_line;
++    CHECK(ps3_perf_on() && ps3_perf_ledger_on() && ps3_perf_frames_on(), "switches on");
++    CHECK(!g_ps3_perf.thread_started, "no writer thread under PS3_PERF_NO_THREAD");
++    test_frame_times_record_per_present();
++    test_frame_times_buffered_not_written_on_present_thread();
++    test_perf_ledger_groups_threads_by_name();
++    test_pipeline_build_event_over_threshold_only();
++    test_park_wait_event_over_50ms();
++    printf("%s\n", s_fail ? "test_perf_ledger: FAILED" : "test_perf_ledger: all passed");
++    return s_fail;
++}
+--- /dev/null
++++ b/tools/test_perf_ledger.py
+@@ -0,0 +1,24 @@
++#!/usr/bin/env python3
++"""Frame-time records are written off the present thread, the CPU ledger groups host
++threads by name, and the pipeline-build and park-wait event lines keep their thresholds
++(libs/video/tests/test_perf_ledger.c, include/ps3emu/ps3_perf.h)."""
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++
++root = Path(__file__).resolve().parents[1]
++if os.name == 'nt':
++    print('SKIP: the perf ledger fixture uses POSIX threads')
++    raise SystemExit(0)
++with tempfile.TemporaryDirectory(prefix='perf-ledger-') as tmp:
++    binary = Path(tmp) / 'test'
++    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-UNDEBUG', '-Wall',
++                    '-pthread', '-I' + str(root / 'include'),
++                    str(root / 'libs/video/tests/test_perf_ledger.c'), '-o', str(binary)],
++                   check=True)
++    result = subprocess.run([str(binary)], timeout=30, capture_output=True, text=True)
++    print(result.stdout.strip())
++    if result.returncode:
++        print(result.stderr[-2000:])
++        raise SystemExit('test_perf_ledger failed')

@@ -1,0 +1,27 @@
+{
+  "_comment": "Dealership showroom (milestone 5 Task 4 fault 4, night 2 Item 1): Dealerships > Honda > the FIT's showroom, from a clone of play-saved-20261101, flip-clocked, silent. The BACKLOG batch 20 recipe (run 20261101-191619): Cross at 2,400 skips the black movie; six Right holds move to Dealerships; Cross, Cross and a Cross hold open the FIT's showroom from about flip 5,880. The showroom runs at about 6 presents a second. Window 'showroom' from 6,000.",
+  "clone_from": "play-saved-20261101",
+  "pad_clock": "flips",
+  "presses": [
+    "2400:cross",
+    "4300:cross",
+    "5200:cross"
+  ],
+  "holds": [
+    "3300+5:right",
+    "3450+5:right",
+    "3600+5:right",
+    "3750+5:right",
+    "3900+5:right",
+    "4050+5:right",
+    "5700+5:cross"
+  ],
+  "sticks": [],
+  "windows": {
+    "showroom": [
+      6000,
+      6400
+    ]
+  },
+  "stop_after_presents": 6400
+}

@@ -1,0 +1,97 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] RSX engine: a depth-only pass's private target has no pitch
+ and no guest memory; review corrections to two comments
+
+Upstream: not yet submitted; written to be upstreamed (generic)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0060)
+
+What (review of 0058): the private colour target a depth-only pass gets
+(location ENG_LOCATION_NO_COLOUR) never had its pitch set, so a slot
+reused after an eviction kept the evicted surface's pitch, which the
+present and guest-store paths read; it is now 0. eng_guest_ptr mapped
+every location that is not RSX local memory as main memory, so "no store
+to guest memory can match it" held only because no caller passed the
+private location; it now returns NULL for anything but local and main.
+The present path's comment called the 1024x1024 surface over GT6's
+display buffer 0 "GT6's scene target"; 0058 (D84) showed it was the
+engine's own binding of the shadow pass's stale colour registers.
+The 0056 test's step comments gave 300 ms and 210 ms where the code
+waits about 600 ms and 550 ms; they now match, and say the wall-clock
+test could flake on a heavily loaded machine.
+Reference: none needed (engine bookkeeping); no emulator code.
+Tests: libs/video/tests/test_color_feedback_engine.c: the private target
+has pitch 0 and no guest pointer (failed before: eng_guest_ptr returned
+main memory for it).
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 7274084..1834b76 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -280,6 +280,9 @@ static const u8* eng_guest_ptr(void* user, u32 location, u32 offset,
+ {
+     (void)user;
+     if (!min_bytes || min_bytes > (256u << 20)) return NULL;
++    /* Only RSX local and main memory are guest memory; the private targets of
++     * depth-only passes (ENG_LOCATION_NO_COLOUR) and anything else are not. */
++    if (location != RSX_LOCATION_LOCAL && location != RSX_LOCATION_MAIN) return NULL;
+     if (s_guest_reader) return s_guest_reader(s_guest_user, location, offset, min_bytes);
+     if (!vm_base) return NULL;
+     const u32 ea = cellGcmResolveLocated(location == RSX_LOCATION_LOCAL, offset);
+@@ -764,6 +767,8 @@ static u32 eng_current_target_set(u32 slots[RSX_BE_MAX_COLOR_TARGETS])
+         const u32 none = eng_surface_get(ENG_LOCATION_NO_COLOUR, sf.zeta_offset, sf.clip_w,
+                                          sf.clip_h, fmt, 0u, aa_grid);
+         if (none == ENG_INVALID) return 0;
++        /* No guest rows: a reused slot must not keep an evicted surface's pitch. */
++        g.surfaces[none].pitch = 0;
+         slots[0] = none;
+         return 1;
+     }
+@@ -3702,8 +3707,10 @@ static void eng_present(u32 buffer_id)
+     const u32 ay = (ps->aa_grid >> 8) ? (ps->aa_grid >> 8) : 1u;
+     const u32 dw = d ? d->width * ax : 0, dh = d ? d->height * ay : 0;
+     if (pitch_mismatch && d && g.be->present_rect && g.last_rect_w == dw && g.last_rect_h == dh) {
+-        /* Only a surface of another pitch is at the buffer's address (GT6's
+-         * 1024x1024 scene target over buffer 0): the video out would scan that
++        /* Only a surface of another pitch is at the buffer's address (as GT6's
++         * buffer 0 had a 1024x1024 surface over it, which was this engine's own
++         * binding of a depth-only pass's stale colour registers, not a GT6
++         * target; 0058, D84): the video out would scan that
+          * memory at the buffer's pitch, which is not this surface's top-left.
+          * Present the last good image of this size again instead (surface 0:
+          * the backend's last rectangle), so no crop of it is shown. */
+diff --git a/libs/video/tests/test_color_feedback_engine.c b/libs/video/tests/test_color_feedback_engine.c
+index ca6cf75..cf721a9 100644
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -55,6 +55,7 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+  {up();u32 tr[4];T(eng_current_target_set(tr)==1&&g.surfaces[tr[0]].location==RSX_LOCATION_LOCAL,"the reset value NONE still draws through A");m(M_COLOR_TARGET,CELL_GCM_SURFACE_TARGET_0);u32 t0[4];T(eng_current_target_set(t0)==1,"colour target A resolves");const u32 disp=t0[0],h0=g.surfaces[disp].handle;
+   m(M_COLOR_TARGET,CELL_GCM_SURFACE_TARGET_NONE);m(M_COLOR_A_PITCH,64);m(M_SURFACE_CLIP_H,128<<16);u32 t1[4];
+   T(eng_current_target_set(t1)==1&&t1[0]!=disp&&g.surfaces[t1[0]].location!=RSX_LOCATION_LOCAL&&g.surfaces[t1[0]].location!=RSX_LOCATION_MAIN,"a NONE target set binds a private colour target, not the guest address");
++  T(g.surfaces[t1[0]].pitch==0&&!eng_guest_ptr(NULL,g.surfaces[t1[0]].location,0x1000,4),"the private target has no pitch and no guest memory");
+   m(M_COLOR_TARGET,CELL_GCM_SURFACE_TARGET_0);m(M_COLOR_A_PITCH,1024);m(M_SURFACE_CLIP_H,256<<16);u32 t2[4];
+   T(eng_current_target_set(t2)==1&&t2[0]==disp&&g.surfaces[disp].handle==h0,"the target at that address survives a depth-only pass");down();}
+  /* Guest writes into a display buffer (D85): GT6 has the picture written into the display
+diff --git a/libs/video/tests/test_gcm_sema_acquire_bound.c b/libs/video/tests/test_gcm_sema_acquire_bound.c
+index 52f3bde..03b5390 100644
+--- a/libs/video/tests/test_gcm_sema_acquire_bound.c
++++ b/libs/video/tests/test_gcm_sema_acquire_bound.c
+@@ -135,7 +135,9 @@ int main(void)
+     cellGcm_rsx_process_fifo();
+     check(s_fifo_getoff == put1, "1: once the label holds its value the stream runs on");
+ 
+-    /* 2. 300 ms after the first wait began, the same label and value wait again. */
++    /* 2. About 600 ms after the first wait began (100 + 500), the same label and value
++     * wait again. The test runs on the wall clock with 100-250 ms of margin, so a
++     * heavily loaded machine could still make it flake. */
+     wait_ms(500);
+     const u32 put2 = put_wait(put1);
+     vm_write32(LABEL_EA, 1);
+@@ -147,7 +149,7 @@ int main(void)
+     cellGcm_rsx_process_fifo();
+     check(s_fifo_getoff < put2, "2: 150 ms into its own wait it still waits");
+ 
+-    /* 3. 210 ms into it: given up, once. */
++    /* 3. About 550 ms into it (150 + 400): given up, once. */
+     wait_ms(400);
+     cellGcm_rsx_process_fifo();
+     check(s_fifo_getoff == put2, "3: at 550 ms the bound ends the wait and the stream runs on");

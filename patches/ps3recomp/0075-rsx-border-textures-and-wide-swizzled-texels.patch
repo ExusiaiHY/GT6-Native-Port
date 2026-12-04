@@ -1,0 +1,598 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] rsx: border textures (BORDER_TEXTURE) and swizzled texels
+ wider than 4 bytes
+
+Upstream: not yet submitted; written to be upstreamed (generic, no title names
+in the code paths)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0074)
+
+What: SET_TEXTURE_FORMAT bit 3 is the border type. When it is clear
+(BORDER_TEXTURE) the image is stored with a ring of border texels round every
+face and level: a swizzled image at next_pow2(w + 8) x next_pow2(h + 8) with
+the image at (4, 4), a linear one with one texel more on each side (rows h + 2
+at the pitch, the image at (1, 1)); compressed formats have none. The engine
+ignored the bit, so such a texture was decoded from the wrong bytes and a cube
+map's faces from the wrong offsets. Gran Turismo 6's ambient light cube (8x8
+W16_Z16_Y16_X16_FLOAT, swizzled, main memory) is one: an SPU job writes six
+16x16 faces (0x3000 bytes) with the image in the middle; read as a plain 8x8
+cube (0xC00 bytes) its faces were the padding and the stale local store the
+job leaves there, halves that read as NaN or thousands, and every surface
+lit by it (road, car body, cockpit) came out in saturated colour blocks.
+
+Also: a swizzled texel wider than 4 bytes is stored as 2 or 4 32-bit words,
+each swizzled as a texel of an image that many times as wide, so the words of
+one texel are not adjacent. The decode took 8- and 16-byte texels as units.
+
+The layout functions take RSX_TEX_LAYOUT_BORDER OR'd into the format; the
+dispatcher reports the bit (rsx_dsp_texture.border_texels) and the engine
+passes it for guest-memory textures (not volumes, not DXT). The pass dump
+marks such a texture "brd". Behaviour reference: RPCS3 Emu/RSX/Common/
+TextureUtils.cpp (get_subresources_layout_impl, get_format_packed_pitch, the
+u32 swizzle of wide blocks) and RSXTexture.cpp border_type(); read only,
+nothing copied.
+
+Test: libs/video/tests/test_texture_border.c, run by
+tools/test_texture_border.py: sizes (16x16 per face, 0x3000 for the cube,
+linear +2, DXT without), the decode of a border FP16 face, of a linear and a
+swizzled A8R8G8B8 border image, the word order of a 2x2 FP16 texture, and an
+unchanged plain swizzled A8R8G8B8. 20 of its checks fail on the old code.
+test_rsx_draw_engine.c's texture fixtures now set bit 3 (BORDER_COLOR), as
+titles do for ordinary textures; left clear, they would now be read as
+border textures.
+---
+diff --git a/libs/video/rsx_dispatch.c b/libs/video/rsx_dispatch.c
+index eca370f1..b9f04cce 100644
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -554,6 +554,9 @@ void rsx_dsp_get_texture(const rsx_dispatch* rsx, u32 unit, rsx_dsp_texture* out
+     out->offset    = rsx_dsp_reg(rsx, base) & 0x7FFFFFFFu;
+     out->location  = (fmt & 3) == 2 ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL;
+     out->cubemap   = (fmt >> 2) & 1;
++    /* Bit 3 is the border type: 1 BORDER_COLOR (no border texels, the usual),
++     * 0 BORDER_TEXTURE (RPCS3 fragment_texture::border_type()). */
++    out->border_texels = !((fmt >> 3) & 1);
+     out->dimension = (fmt >> 4) & 0xF;
+     out->format    = (fmt >> 8) & 0xFF;
+     out->mipmaps   = fmt >> 16;
+diff --git a/libs/video/rsx_dispatch.h b/libs/video/rsx_dispatch.h
+index c4e4d849..5d0d7a54 100644
+--- a/libs/video/rsx_dispatch.h
++++ b/libs/video/rsx_dispatch.h
+@@ -266,6 +266,8 @@ typedef struct rsx_dsp_texture {
+     u32 filter;          /* raw min/mag filter word (TEX_FILTER)            */
+     u32 control0;        /* raw TEX_CONTROL0 word (enable[31], LOD fields)  */
+     u32 border_color;
++    u32 border_texels;   /* FORMAT bit 3 clear: BORDER_TEXTURE, the image is
++                            stored with a ring of border texels             */
+ } rsx_dsp_texture;
+ void rsx_dsp_get_texture(const rsx_dispatch* rsx, u32 unit, rsx_dsp_texture* out);
+ 
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 21f1de87..83e32008 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -3266,10 +3266,19 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+                 }
+             }
+         }
+-        textures[u] = eng_texture_slot(t.location, t.offset, t.format,
++        /* A border texture (FORMAT bit 3 clear) is stored with a ring of
++         * border texels round each face and level (RSX_TEX_LAYOUT_BORDER);
++         * compressed ones have none. Gran Turismo 6's 8x8 FP16 ambient cube,
++         * read as a plain 8x8, took its faces from the padding and the stale
++         * local store an SPU job left there: huge or NaN halves, the car and
++         * road in saturated colour blocks. Volumes keep the plain layout. */
++        const int is_volume = t.dimension == 3 && !t.cubemap;
++        const u32 layout_fmt = t.format |
++            ((t.border_texels && !compressed && !is_volume) ? RSX_TEX_LAYOUT_BORDER : 0u);
++        textures[u] = eng_texture_slot(t.location, t.offset, layout_fmt,
+                                        t.width, t.height, t.mipmaps, t.pitch,
+                                        (int)t.cubemap, t.remap & 0xFFFFu,
+-                                       (t.dimension == 3 && !t.cubemap) ? t.depth : 1u);
++                                       is_volume ? t.depth : 1u);
+         s_bind_src[u] = 'G';
+     }
+     return mask;
+@@ -3598,8 +3607,9 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
+             if (!(tex_mask & (1u << u))) continue;
+             rsx_dsp_texture t;
+             rsx_dsp_get_texture(&g.rsx, u, &t);
+-            fprintf(s_pd.draws_log, " t%u %u:0x%08X f%02X %ux%u p%u r%04X %c", u, t.location,
+-                    t.offset, t.format & 0xFFu, t.width, t.height, t.pitch, t.remap & 0xFFFFu, s_bind_src[u]);
++            fprintf(s_pd.draws_log, " t%u %u:0x%08X f%02X %ux%u p%u r%04X%s %c", u, t.location,
++                    t.offset, t.format & 0xFFu, t.width, t.height, t.pitch, t.remap & 0xFFFFu,
++                    t.border_texels ? " brd" : "", s_bind_src[u]);
+             /* A guest upload: how many of its bytes in memory are non-zero (an
+              * all-zero texture is one nothing has written yet). */
+             if (s_bind_src[u] == 'G') {
+diff --git a/libs/video/rsx_texture_layout.c b/libs/video/rsx_texture_layout.c
+index 51a30a23..9ce78c2f 100644
+--- a/libs/video/rsx_texture_layout.c
++++ b/libs/video/rsx_texture_layout.c
+@@ -59,6 +59,9 @@ void rsx_texture_layout_pitched(u32 rsx_fmt, u32 w, u32 h, u32 pitch,
+     out->compressed     = 0;
+     out->block_bytes    = 0;
+     out->fmt            = RSX_TEXFMT_R8;
++    out->border         = 0;
++    out->src_w          = w;
++    out->src_h          = h;
+ 
+     switch (basef) {
+     /* Four bytes, A,R,G,B. D8R8G8B8 is the same image with no alpha channel:
+@@ -110,8 +113,24 @@ void rsx_texture_layout_pitched(u32 rsx_fmt, u32 w, u32 h, u32 pitch,
+         out->swizzled  = !(rsx_fmt & 0x20u) &&
+                          w && h &&
+                          (w & (w - 1u)) == 0u && (h & (h - 1u)) == 0u;
++        /* Border texels (RSX_TEX_LAYOUT_BORDER): a swizzled image is stored
++         * padded to the next powers of two of w + 8 and h + 8, which are
++         * powers of two whatever w and h are; a linear one has one more texel
++         * each side. `rows` stays the image's: it is what the decode writes. */
++        if ((rsx_fmt & RSX_TEX_LAYOUT_BORDER) && w && h) {
++            if (!(rsx_fmt & 0x20u)) {
++                out->swizzled = 1;
++                out->border   = 4;
++                out->src_w    = 1u << rsx_log2_ceil(w + 8u);
++                out->src_h    = 1u << rsx_log2_ceil(h + 8u);
++            } else {
++                out->border   = 1;
++                out->src_w    = w + 2u;
++                out->src_h    = h + 2u;
++            }
++        }
+         out->bytes_per_texel = src_bpp;
+-        out->row_bytes = w * src_bpp;
++        out->row_bytes = out->src_w * src_bpp;
+         /* A swizzled image has no rows to space out, so the pitch register
+          * only applies to a linear one. */
+         if (pitch > out->row_bytes && (rsx_fmt & 0x20u))
+@@ -121,7 +140,7 @@ void rsx_texture_layout_pitched(u32 rsx_fmt, u32 w, u32 h, u32 pitch,
+         out->dst_row_bytes       = w * dst_bpp;
+     }
+ 
+-    out->face_bytes = out->row_bytes * out->rows;
++    out->face_bytes = out->row_bytes * (out->compressed ? out->rows : out->src_h);
+ }
+ 
+ u32 rsx_texture_mip_chain(u32 rsx_fmt, u32 w, u32 h, u32 levels, u32 pitch,
+@@ -288,6 +307,33 @@ void rsx_texture_decode(void* dst, u32 dst_pitch,
+     const u32 l2w = rsx_log2_ceil(w), l2h = rsx_log2_ceil(h);
+     const u32 sbpp = tl->bytes_per_texel, dbpp = tl->dst_bytes_per_texel;
+ 
++    /* A linear border texture: the image starts one row and one texel in. */
++    if (tl->border && !tl->swizzled)
++        src += (size_t)tl->border * tl->row_bytes + (size_t)tl->border * sbpp;
++
++    /* A swizzled image with a border, or with texels wider than 4 bytes: each
++     * texel's 32-bit words are swizzled as texels of an image k times as wide
++     * (k = 1 up to 4 bytes, else bytes / 4), in the stored rectangle, from
++     * (border, border). Texel by texel; these images are small. */
++    if (tl->swizzled && (tl->border || sbpp > 4u)) {
++        const u32 k = sbpp > 4u ? sbpp / 4u : 1u, unit = sbpp / k;
++        const u32 sw = tl->src_w ? tl->src_w : w, sh = tl->src_h ? tl->src_h : h;
++        const u32 sl2w = rsx_log2_ceil(sw * k), sl2h = rsx_log2_ceil(sh);
++        const u32 b = tl->border;
++        u8 texel[16];
++        for (u32 y = 0; y < h; y++) {
++            u8* drow = d + (size_t)y * dst_pitch;
++            for (u32 x = 0; x < w; x++) {
++                for (u32 j = 0; j < k; j++)
++                    memcpy(texel + j * unit,
++                           src + (size_t)rsx_swizzle_offset((x + b) * k + j, y + b, sl2w, sl2h) * unit,
++                           unit);
++                decode_texel(tl, texel, drow + (size_t)x * dbpp, argb_as_rgba);
++            }
++        }
++        return;
++    }
++
+     /* R8 and R8G8 reach the host byte for byte. A linear one is then a
+      * straight row copy, which is worth keeping as a separate path: it is the
+      * common case (Bink video planes, the G8B8 font atlas) and by far the
+diff --git a/libs/video/rsx_texture_layout.h b/libs/video/rsx_texture_layout.h
+index 1ac2845e..baa6949a 100644
+--- a/libs/video/rsx_texture_layout.h
++++ b/libs/video/rsx_texture_layout.h
+@@ -65,8 +65,23 @@ typedef struct {
+     u32  face_bytes;      /* row_bytes * rows: one face, one mip level       */
+     u32  dst_bytes_per_texel; /* DECODED bytes per texel; 0 when compressed  */
+     u32  dst_row_bytes;   /* DECODED row, tightly packed                     */
++    u32  border;          /* border texels stored on each side (0, 1 or 4)   */
++    u32  src_w, src_h;    /* stored texel dimensions, border included        */
+ } rsx_tex_layout;
+ 
++/* OR'd into the `rsx_fmt` argument of the layout functions below: the texture
++ * stores border texels (SET_TEXTURE_FORMAT bit 3 clear, BORDER_TEXTURE). The
++ * format byte never has this bit, so a key that includes it stays distinct.
++ *
++ * Such a texture keeps a ring of texels round the image. A swizzled one is
++ * stored at next_pow2(w + 8) x next_pow2(h + 8) with the image at (4, 4); a
++ * linear one at w + 2 by h + 2 rows (at its pitch) with the image at (1, 1);
++ * every level of the chain likewise. Compressed formats have none (RPCS3
++ * TextureUtils.cpp get_subresources_layout_impl: border_size 4 or 1; DXT is
++ * passed without). Gran Turismo 6's 8x8 FP16 ambient cube is one: six faces of
++ * 16x16, 0x3000 bytes, where the image without the border would be 0xC00. */
++#define RSX_TEX_LAYOUT_BORDER 0x100u
++
+ /* Classify `rsx_fmt` (the NV4097 SET_TEXTURE_FORMAT byte) at `w` x `h`.
+  *
+  * `swizzled` is set when the LN bit (0x20) is clear, the format is not
+@@ -165,6 +180,13 @@ u32 rsx_log2_ceil(u32 v);
+  * formats are copied block-row by block-row without touching the payload,
+  * because BC1/2/3 are bit-identical to DXT1/23/45.
+  *
++ * A swizzled texel wider than 4 bytes (W16_Z16_Y16_X16_FLOAT, W32_Z32_Y32_X32_
++ * FLOAT) is stored as 2 or 4 32-bit words, each swizzled as a texel of an image
++ * 2 or 4 times as wide (RPCS3 TextureUtils.cpp: "Maximum block size on RSX is 4
++ * bytes. Wider blocks are stored as multiple texels."), so its words are not
++ * contiguous unless the image is one texel high. A border texture is read from
++ * its image at (border, border) inside the stored rectangle.
++ *
+  * Output is always tightly packed within each row, so a backend only supplies
+  * the destination and its pitch -- it needs to know nothing about swizzling,
+  * channel order, endianness or block sizes.
+diff --git a/libs/video/tests/test_rsx_draw_engine.c b/libs/video/tests/test_rsx_draw_engine.c
+index e9e18cec..ed45ed46 100644
+--- a/libs/video/tests/test_rsx_draw_engine.c
++++ b/libs/video/tests/test_rsx_draw_engine.c
+@@ -452,11 +452,15 @@ static void draw_triangle(void)
+ 
+ /* Bind unit 0 at `offset` in `location` (0 = local, 1 = main), 4x4 A8R8G8B8
+  * linear with one level. */
++/* SET_TEXTURE_FORMAT bit 3: BORDER_COLOR, no border texels, as titles set it
++ * for ordinary textures (clear, BORDER_TEXTURE, the image is stored with a ring
++ * of border texels round it). */
++#define TEX_BORDER_COLOR (1u << 3)
+ static void bind_texture_unit(u32 location, u32 offset)
+ {
+     const u32 dma = (location == RSX_LOCATION_MAIN) ? 2u : 1u;
+     m(M_TEX_UNIT + 0x00, offset);
+-    m(M_TEX_UNIT + 0x04, dma | (2u << 4) | ((0x85u | 0x20u) << 8) | (1u << 16));
++    m(M_TEX_UNIT + 0x04, dma | TEX_BORDER_COLOR | (2u << 4) | ((0x85u | 0x20u) << 8) | (1u << 16));
+     m(M_TEX_UNIT + 0x0C, 0x80000000u);        /* control0: unit enable */
+     m(M_TEX_UNIT + 0x10, 0xAAE4u);            /* identity crossbar */
+     m(M_TEX_UNIT + 0x18, (4u << 16) | 4u);    /* image rect 4x4 */
+@@ -734,7 +738,7 @@ static void test_texture_lookup_memo(void)
+ static void bind_big_texture(void)
+ {
+     m(M_TEX_UNIT + 0x00, BIG_TEX_OFFSET);
+-    m(M_TEX_UNIT + 0x04, 2u | (2u << 4) | ((0x85u | 0x20u) << 8) | (1u << 16));
++    m(M_TEX_UNIT + 0x04, 2u | TEX_BORDER_COLOR | (2u << 4) | ((0x85u | 0x20u) << 8) | (1u << 16));
+     m(M_TEX_UNIT + 0x0C, 0x80000000u);
+     m(M_TEX_UNIT + 0x10, 0xAAE4u);
+     m(M_TEX_UNIT + 0x18, (BIG_TEX_DIM << 16) | BIG_TEX_DIM);
+@@ -1809,7 +1813,7 @@ static u32 sample_depth(void)
+     m(M_DEPTH_TEST, 0u);
+     m(M_DEPTH_WRITE, 0u);
+     bind_texture_unit(RSX_LOCATION_LOCAL, ZETA_OFFSET);
+-    m(M_TEX_UNIT + 0x04, 1u | (2u << 4) | ((0x90u | 0x20u) << 8) | (1u << 16));
++    m(M_TEX_UNIT + 0x04, 1u | TEX_BORDER_COLOR | (2u << 4) | ((0x90u | 0x20u) << 8) | (1u << 16));
+     draw_triangle();
+     return stub.bound_tex[0];
+ }
+@@ -1883,7 +1887,7 @@ static void depth_pass_then_read_as(u32 zfmt, u32 tex_fmt, u32 pitch, int keep_z
+     m(M_DEPTH_TEST, 0u);
+     m(M_DEPTH_WRITE, 0u);
+     bind_texture_unit(RSX_LOCATION_LOCAL, ZETA_OFFSET);
+-    m(M_TEX_UNIT + 0x04, 1u | (2u << 4) | ((tex_fmt | 0x20u) << 8) | (1u << 16));
++    m(M_TEX_UNIT + 0x04, 1u | TEX_BORDER_COLOR | (2u << 4) | ((tex_fmt | 0x20u) << 8) | (1u << 16));
+     m(0x1840 /* control3: pitch */, pitch);
+ }
+ 
+@@ -2199,7 +2203,7 @@ static void test_color_read_as_float(void)
+      * are stored as A,R,G,B first. */
+     m(M_COLOR_A_OFFSET, 0x90000u);
+     bind_texture_unit(RSX_LOCATION_LOCAL, 0x40000u);
+-    m(M_TEX_UNIT + 0x04, 1u | (2u << 4) | ((0x9Cu | 0x20u) << 8) | (1u << 16));
++    m(M_TEX_UNIT + 0x04, 1u | TEX_BORDER_COLOR | (2u << 4) | ((0x9Cu | 0x20u) << 8) | (1u << 16));
+     const int uploads = stub.n_texture_create;
+     draw_triangle();
+     const u8* p = vm_base + GUEST_LOCAL_EA + 0x40000u;
+@@ -2222,7 +2226,7 @@ static void test_engine_rewrite_reuploads(void)
+     m(M_CLEAR_BUFFERS, 0xF0u);                   /* a colour write at 0x40000 */
+     m(M_COLOR_A_OFFSET, 0x90000u);
+     bind_texture_unit(RSX_LOCATION_LOCAL, 0x40000u);
+-    m(M_TEX_UNIT + 0x04, 1u | (2u << 4) | ((0x9Cu | 0x20u) << 8) | (1u << 16));
++    m(M_TEX_UNIT + 0x04, 1u | TEX_BORDER_COLOR | (2u << 4) | ((0x9Cu | 0x20u) << 8) | (1u << 16));
+     draw_triangle();
+     const int first = stub.n_texture_create;
+     const u32 first_tex = stub.bound_tex[0];
+diff --git a/libs/video/tests/test_texture_border.c b/libs/video/tests/test_texture_border.c
+new file mode 100644
+index 00000000..df2f7164
+--- /dev/null
++++ b/libs/video/tests/test_texture_border.c
+@@ -0,0 +1,228 @@
++/*
++ * ps3recomp - border textures and wide swizzled texels (rsx_texture_layout)
++ *
++ *   cc -I include -I libs/video -o /tmp/t libs/video/tests/test_texture_border.c \
++ *      libs/video/rsx_texture_layout.c && /tmp/t
++ *
++ * A texture whose SET_TEXTURE_FORMAT bit 3 is clear (BORDER_TEXTURE) stores a
++ * ring of border texels: a swizzled one at next_pow2(w + 8) x next_pow2(h + 8)
++ * with the image at (4, 4), a linear one with one texel more each side. A
++ * swizzled texel wider than 4 bytes is stored as 32-bit words, each swizzled as
++ * a texel of an image that many times as wide. Behaviour reference: RPCS3
++ * Emu/RSX/Common/TextureUtils.cpp (read only, nothing copied). The expected
++ * positions here come from a bit-by-bit Morton interleave written out in this
++ * file, not from rsx_swizzle_offset.
++ */
++#include "rsx_texture_layout.h"
++
++#include <stdio.h>
++#include <string.h>
++
++static int g_fail = 0;
++
++#define CHECK_EQ(got, want)                                                \
++    do { unsigned long long _g = (unsigned long long)(got),                \
++                            _w = (unsigned long long)(want);               \
++         if (_g != _w) { printf("FAIL %s:%d  %s = %llu, want %llu\n",      \
++                                __FILE__, __LINE__, #got, _g, _w);         \
++                         g_fail++; } } while (0)
++
++#define FMT_A8R8G8B8 0x85u
++#define FMT_DXT1     0x86u
++#define FMT_W16      0x9Au   /* W16_Z16_Y16_X16_FLOAT */
++#define LN           0x20u
++
++/* Morton index of (x, y) in a 2^lw x 2^lh image: x bit, y bit, ... while both
++ * have bits, then the rest of the longer axis. */
++static unsigned morton(unsigned x, unsigned y, unsigned lw, unsigned lh)
++{
++    unsigned off = 0, bit = 0, i;
++    for (i = 0; i < lw || i < lh; i++) {
++        if (i < lw && i < lh) {
++            off |= ((x >> i) & 1u) << bit++;
++            off |= ((y >> i) & 1u) << bit++;
++        } else if (i < lw) {
++            off |= ((x >> i) & 1u) << bit++;
++        } else {
++            off |= ((y >> i) & 1u) << bit++;
++        }
++    }
++    return off;
++}
++
++static void put_be16(unsigned char* p, unsigned v) { p[0] = (unsigned char)(v >> 8); p[1] = (unsigned char)v; }
++static unsigned get_le16(const unsigned char* p) { return (unsigned)p[0] | ((unsigned)p[1] << 8); }
++
++static void test_layout_sizes(void)
++{
++    rsx_tex_layout tl;
++    /* GT6's ambient cube: 8x8 FP16, swizzled, border texels. */
++    rsx_texture_layout(FMT_W16 | RSX_TEX_LAYOUT_BORDER, 8, 8, &tl);
++    CHECK_EQ(tl.border, 4);
++    CHECK_EQ(tl.src_w, 16);
++    CHECK_EQ(tl.src_h, 16);
++    CHECK_EQ(tl.swizzled, 1);
++    CHECK_EQ(tl.rows, 8);
++    CHECK_EQ(tl.face_bytes, 16 * 16 * 8);
++    CHECK_EQ(rsx_texture_cube_face_stride(FMT_W16 | RSX_TEX_LAYOUT_BORDER, 8, 8, 1, 0) * 6u, 0x3000);
++    /* Without the flag, as before. */
++    rsx_texture_layout(FMT_W16, 8, 8, &tl);
++    CHECK_EQ(tl.border, 0);
++    CHECK_EQ(tl.face_bytes, 8 * 8 * 8);
++    CHECK_EQ(rsx_texture_cube_face_stride(FMT_W16, 8, 8, 1, 0) * 6u, 0xC00);
++    /* A non-power-of-two image with a border is still swizzled (padded to
++     * powers of two): 6x3 -> 16x16. */
++    rsx_texture_layout(FMT_A8R8G8B8 | RSX_TEX_LAYOUT_BORDER, 6, 3, &tl);
++    CHECK_EQ(tl.swizzled, 1);
++    CHECK_EQ(tl.src_w, 16);
++    CHECK_EQ(tl.src_h, 16);
++    /* Linear: one texel each side, rows at the pitch. */
++    rsx_texture_layout_pitched(FMT_A8R8G8B8 | LN | RSX_TEX_LAYOUT_BORDER, 4, 4, 64, &tl);
++    CHECK_EQ(tl.border, 1);
++    CHECK_EQ(tl.row_bytes, 64);
++    CHECK_EQ(tl.face_bytes, 64 * 6);
++    rsx_texture_layout(FMT_A8R8G8B8 | LN | RSX_TEX_LAYOUT_BORDER, 4, 4, &tl);
++    CHECK_EQ(tl.row_bytes, 6 * 4);
++    /* Compressed formats have no border. */
++    rsx_texture_layout(FMT_DXT1 | RSX_TEX_LAYOUT_BORDER, 8, 8, &tl);
++    CHECK_EQ(tl.border, 0);
++    CHECK_EQ(tl.face_bytes, 2 * 2 * 8);
++    /* Every level of a chain is padded: 8x8 and 4x4 levels both 16x16. */
++    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
++    unsigned n = rsx_texture_mip_chain(FMT_W16 | RSX_TEX_LAYOUT_BORDER, 8, 8, 2, 0, lv);
++    CHECK_EQ(n, 2);
++    CHECK_EQ(lv[1].offset, 2048);
++    CHECK_EQ(lv[1].tl.face_bytes, 2048);
++}
++
++/* An 8x8 FP16 face with a border: texel (x, y) of the image holds halves
++ * (x, y, 7, 9) as raw bits; its two 32-bit words sit at the Morton index of
++ * ((x + 4) * 2 + j, y + 4) in a 32 x 16 grid of words. The ring and the
++ * padding hold 0xFFFF (a NaN): none of it may reach the image. */
++static void test_decode_border_fp16(void)
++{
++    static unsigned char src[16 * 16 * 8];
++    memset(src, 0xFF, sizeof src);
++    for (unsigned y = 0; y < 8; y++)
++        for (unsigned x = 0; x < 8; x++)
++            for (unsigned j = 0; j < 2; j++) {
++                unsigned char* w = src + morton((x + 4) * 2 + j, y + 4, 5, 4) * 4u;
++                put_be16(w, j ? 7u : x);
++                put_be16(w + 2, j ? 9u : y);
++            }
++    rsx_tex_layout tl;
++    rsx_texture_layout(FMT_W16 | RSX_TEX_LAYOUT_BORDER, 8, 8, &tl);
++    unsigned char dst[8 * 8 * 8];
++    memset(dst, 0, sizeof dst);
++    rsx_texture_decode(dst, tl.dst_row_bytes, src, 8, 8, &tl, 0);
++    int bad = 0;
++    for (unsigned y = 0; y < 8; y++)
++        for (unsigned x = 0; x < 8; x++) {
++            const unsigned char* t = dst + (y * 8 + x) * 8;
++            if (get_le16(t) != x || get_le16(t + 2) != y || get_le16(t + 4) != 7 ||
++                get_le16(t + 6) != 9) bad++;
++        }
++    CHECK_EQ(bad, 0);
++}
++
++/* No border, 2x2 FP16: words are swizzled in a 4 x 2 grid, so texel (1, 0)
++ * is words 4 and 5 and texel (0, 1) words 2 and 3. */
++static void test_decode_wide_swizzle(void)
++{
++    unsigned char src[2 * 2 * 8];
++    for (unsigned i = 0; i < 8; i++) {   /* word i: halves (i, 100 + i) */
++        put_be16(src + i * 4, i);
++        put_be16(src + i * 4 + 2, 100 + i);
++    }
++    rsx_tex_layout tl;
++    rsx_texture_layout(FMT_W16, 2, 2, &tl);
++    unsigned char dst[2 * 2 * 8];
++    rsx_texture_decode(dst, tl.dst_row_bytes, src, 2, 2, &tl, 0);
++    const unsigned want_first_word[4] = { 0, 4, 2, 6 };   /* (0,0) (1,0) (0,1) (1,1) */
++    for (unsigned t = 0; t < 4; t++) {
++        CHECK_EQ(get_le16(dst + t * 8), want_first_word[t]);
++        CHECK_EQ(get_le16(dst + t * 8 + 4), want_first_word[t] + 1);
++    }
++}
++
++/* Linear A8R8G8B8 with a border: the image starts one row and one texel in. */
++static void test_decode_linear_border(void)
++{
++    unsigned char src[6 * 64];
++    memset(src, 0xEE, sizeof src);
++    for (unsigned y = 0; y < 4; y++)
++        for (unsigned x = 0; x < 4; x++) {
++            unsigned char* p = src + (y + 1) * 64 + (x + 1) * 4;
++            p[0] = 0xFF; p[1] = (unsigned char)x; p[2] = (unsigned char)y; p[3] = 0x55;   /* A,R,G,B */
++        }
++    rsx_tex_layout tl;
++    rsx_texture_layout_pitched(FMT_A8R8G8B8 | LN | RSX_TEX_LAYOUT_BORDER, 4, 4, 64, &tl);
++    unsigned char dst[4 * 4 * 4];
++    rsx_texture_decode(dst, tl.dst_row_bytes, src, 4, 4, &tl, 0);
++    int bad = 0;
++    for (unsigned y = 0; y < 4; y++)
++        for (unsigned x = 0; x < 4; x++) {
++            const unsigned char* t = dst + (y * 4 + x) * 4;   /* R,G,B,A */
++            if (t[0] != x || t[1] != y || t[2] != 0x55 || t[3] != 0xFF) bad++;
++        }
++    CHECK_EQ(bad, 0);
++}
++
++/* A swizzled A8R8G8B8 border texture: texel (x, y) at Morton (x + 4, y + 4)
++ * of a 16x16 image. */
++static void test_decode_argb_border(void)
++{
++    static unsigned char src[16 * 16 * 4];
++    memset(src, 0xEE, sizeof src);
++    for (unsigned y = 0; y < 8; y++)
++        for (unsigned x = 0; x < 8; x++) {
++            unsigned char* p = src + morton(x + 4, y + 4, 4, 4) * 4u;
++            p[0] = 0xFF; p[1] = (unsigned char)x; p[2] = (unsigned char)y; p[3] = 0x33;
++        }
++    rsx_tex_layout tl;
++    rsx_texture_layout(FMT_A8R8G8B8 | RSX_TEX_LAYOUT_BORDER, 8, 8, &tl);
++    unsigned char dst[8 * 8 * 4];
++    rsx_texture_decode(dst, tl.dst_row_bytes, src, 8, 8, &tl, 0);
++    int bad = 0;
++    for (unsigned y = 0; y < 8; y++)
++        for (unsigned x = 0; x < 8; x++) {
++            const unsigned char* t = dst + (y * 8 + x) * 4;
++            if (t[0] != x || t[1] != y || t[2] != 0x33 || t[3] != 0xFF) bad++;
++        }
++    CHECK_EQ(bad, 0);
++}
++
++/* Without the flag a 4-byte swizzled texture decodes as it always did. */
++static void test_decode_argb_plain(void)
++{
++    unsigned char src[4 * 4 * 4];
++    for (unsigned y = 0; y < 4; y++)
++        for (unsigned x = 0; x < 4; x++) {
++            unsigned char* p = src + morton(x, y, 2, 2) * 4u;
++            p[0] = 0xFF; p[1] = (unsigned char)x; p[2] = (unsigned char)y; p[3] = 0x11;
++        }
++    rsx_tex_layout tl;
++    rsx_texture_layout(FMT_A8R8G8B8, 4, 4, &tl);
++    unsigned char dst[4 * 4 * 4];
++    rsx_texture_decode(dst, tl.dst_row_bytes, src, 4, 4, &tl, 0);
++    int bad = 0;
++    for (unsigned y = 0; y < 4; y++)
++        for (unsigned x = 0; x < 4; x++) {
++            const unsigned char* t = dst + (y * 4 + x) * 4;
++            if (t[0] != x || t[1] != y || t[2] != 0x11 || t[3] != 0xFF) bad++;
++        }
++    CHECK_EQ(bad, 0);
++}
++
++int main(void)
++{
++    test_layout_sizes();
++    test_decode_border_fp16();
++    test_decode_wide_swizzle();
++    test_decode_linear_border();
++    test_decode_argb_border();
++    test_decode_argb_plain();
++    if (g_fail) { printf("%d check(s) failed\n", g_fail); return 1; }
++    printf("test_texture_border: all checks passed\n");
++    return 0;
++}
+diff --git a/tools/test_texture_border.py b/tools/test_texture_border.py
+new file mode 100755
+index 00000000..07bf6b1d
+--- /dev/null
++++ b/tools/test_texture_border.py
+@@ -0,0 +1,59 @@
++#!/usr/bin/env python3
++"""Border textures and wide swizzled texels in the RSX texture layout.
++
++A texture whose SET_TEXTURE_FORMAT bit 3 is clear (BORDER_TEXTURE) stores a
++ring of border texels round every face and level: swizzled at next_pow2(w + 8)
++x next_pow2(h + 8) with the image at (4, 4), linear with one texel more each
++side. A swizzled texel wider than 4 bytes is stored as 32-bit words swizzled as
++texels of a wider image. Read as a plain texture, Gran Turismo 6's 8x8 FP16
++ambient cube took its faces from the padding (NaN and huge halves, the car and
++road drawn in saturated colour blocks). libs/video/tests/test_texture_border.c
++checks the sizes, the cube stride (0x3000 for GT6's cube) and the decode.
++
++Needs a host C compiler (under CI=1 a missing one fails instead of skipping).
++
++Usage:
++    python3 tools/test_texture_border.py
++"""
++
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++
++TOOLS = os.path.dirname(os.path.abspath(__file__))
++ROOT = os.path.dirname(TOOLS)
++SOURCES = [os.path.join(ROOT, "libs", "video", "tests", "test_texture_border.c"),
++           os.path.join(ROOT, "libs", "video", "rsx_texture_layout.c")]
++
++
++def _cc():
++    return (shutil.which(os.environ.get("CC", "cc")) or shutil.which("clang")
++            or shutil.which("gcc"))
++
++
++def main():
++    cc = _cc()
++    if cc is None:
++        if os.environ.get("CI"):
++            print("FAIL: no C compiler found")
++            return 1
++        print("skip test_texture_border.c: no C compiler")
++        return 0
++    with tempfile.TemporaryDirectory() as td:
++        exe = os.path.join(td, "test_texture_border")
++        r = subprocess.run([cc, "-std=gnu17", "-w", "-I" + os.path.join(ROOT, "include"),
++                            "-I" + os.path.join(ROOT, "libs", "video"), "-o", exe] + SOURCES,
++                           capture_output=True, text=True)
++        if r.returncode != 0:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-4000:])
++            return 1
++        r = subprocess.run([exe], capture_output=True, text=True, timeout=60)
++        print(r.stdout)
++        return r.returncode
++
++
++if __name__ == "__main__":
++    sys.exit(main())

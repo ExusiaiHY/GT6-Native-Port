@@ -1,0 +1,289 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] rsx: a linear mipmapped texture inside a colour surface reads
+ its levels from where the pitch puts them (color_snapshot_mips)
+
+Upstream: not yet submitted; written to be upstreamed (generic, no title names
+in the code paths)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0089)
+
+What:
+- rsx_draw_engine.c: a texture at a sampled colour surface's own address that
+  is linear, 2D, has more than one level, is at the surface's pitch and in a
+  format the surface holds as is, and whose levels all lie inside the surface,
+  reads level k from the rectangle sum(h_j, j < k) rows down at column 0,
+  max(w >> k, 1) x max(h >> k, 1): every level of a linear texture is at the
+  pitch register's pitch (behaviour follows RPCS3's padded-row layout). It
+  binds a mipmapped copy of those rectangles from the new optional backend
+  call color_snapshot_mips (pass-dump source m; "[rsx engine] mipmapped
+  surface reads after N frames: M"). Before, the top-left rectangle read
+  refused a texture with levels, and it was bound as the whole surface (S),
+  so normalised coordinates spread it over the levels below level 0.
+- rsx_draw_engine.h: color_snapshot_mips (appended last).
+- rsx_metal_backend.m: color_snapshot_mips as one blit per level in command
+  order into a private mipmapped texture (host scale 1 only); the snapshot
+  record gains a destination level; remap views span every level of the
+  texture they view (they took level 0 only).
+- tests/test_color_feedback_engine.c: a ten-level 512x256 texture in a 512x512
+  surface binds a mipmapped copy, level k at sum(h_j) rows and half size; one
+  level, levels past the surface, or no backend call read as before.
+
+Why: Gran Turismo 6 draws its showroom floor's reflection into 512x256 of a
+512x512 target (pitch 2048) and its blurred levels below it, then samples it
+as a 512x256 texture with ten levels; the floor read the black beside the
+levels, a staircase over the lower right of the picture.
+
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -201,6 +201,7 @@
+ 
+     eng_surface surfaces[ENG_MAX_SURFACES];
+     u64 overlap_copies;     /* copies between overlapping surfaces taken */
++    u64 reads_mips;         /* mipmapped copies of a surface's levels (m)  */
+     u32 n_surfaces;
+     eng_zdepth zdepths[ENG_MAX_ZDEPTHS];
+     u32 n_zdepths;
+@@ -3095,6 +3096,53 @@
+     return eng_color_feedback_subrect(s, t, &sf);
+ }
+ 
++/* A linear mipmapped 2D texture at a colour surface's own address, at its
++ * pitch and in a format it reads as is: where each level lies in the
++ * surface. Every level of a linear texture is at the pitch register's pitch
++ * (behaviour follows RPCS3's padded-row layout), so level k starts
++ * sum(h_j, j < k) rows down, at column 0, max(w >> k, 1) x max(h >> k, 1).
++ * Gran Turismo 6 renders its showroom floor's reflection into 512x256 of a
++ * 512x512 target (pitch 2048) and its blurred levels below it (256x128 at row
++ * 256, 128x64 at row 384, ...), then samples it as a 512x256 texture with ten
++ * levels. Bound as the whole surface (S), normalised coordinates spread the
++ * texture over all 512 rows, and the floor read the black right of each level
++ * in a staircase. Fills rects[], returns the level count, or 0. */
++static u32 eng_sampled_mips(const eng_surface* s, const rsx_dsp_texture* t,
++                            u32 rects[RSX_MAX_TEXTURE_LEVELS][4])
++{
++    if (t->mipmaps <= 1 || t->offset != s->offset || !t->pitch || s->pitch != t->pitch)
++        return 0;
++    rsx_dsp_texture one = *t;
++    one.mipmaps = 1;
++    if (t->width > s->w || t->height > s->h) return 0;
++    /* Level 0 must be a rectangle the surface holds at this format and pitch. */
++    eng_surface probe = *s;
++    probe.w = t->width; probe.h = t->height;
++    rsx_dsp_surface sf;
++    memset(&sf, 0, sizeof sf);
++    switch (s->fmt) {
++    case RSX_BE_FMT_R8G8B8A8:      sf.color_format = 8;  break;
++    case RSX_BE_FMT_R16G16B16A16F: sf.color_format = 11; break;
++    case RSX_BE_FMT_R32G32B32A32F: sf.color_format = 12; break;
++    case RSX_BE_FMT_R32F:          sf.color_format = 13; break;
++    default: return 0;
++    }
++    sf.raster_type = 1;
++    if ((s->aa_grid & 0xFFu) > 1 || (s->aa_grid >> 8) > 1) return 0;
++    if (!eng_color_feedback_compatible(&probe, &one, &sf)) return 0;
++    u32 n = t->mipmaps < RSX_MAX_TEXTURE_LEVELS ? t->mipmaps : RSX_MAX_TEXTURE_LEVELS;
++    u32 w = t->width, h = t->height, y = 0, k = 0;
++    for (; k < n; k++) {
++        if (y + h > s->h || w > s->w) return 0;
++        rects[k][0] = 0; rects[k][1] = y; rects[k][2] = w; rects[k][3] = h;
++        y += h;
++        if (w == 1 && h == 1) { k++; break; }
++        w = w > 1 ? w >> 1 : 1;
++        h = h > 1 ? h >> 1 : 1;
++    }
++    return k;
++}
++
+ /* The colour surface whose memory holds linear texture `t` at an offset past
+  * its start, at the surface's pitch, in a format the texture reads as is, with
+  * the texture's rows inside the surface: the slot, with the rectangle's
+@@ -3207,7 +3255,8 @@
+  * reinterpreted, S a colour surface sampled directly, s a copy of a smaller
+  * texture's top-left rectangle of another colour surface, i a copy of the
+  * rectangle of a colour surface that holds the texture's address past its
+- * start, C a cube map copied from six colour surfaces (0064), Z a depth
++ * start, C a cube map copied from six colour surfaces (0064), m a mipmapped
++ * copy of a linear texture's levels inside a surface (0090), Z a depth
+  * snapshot found by address alone, G guest memory. */
+ static char s_bind_src[RSX_BE_MAX_TEXTURES];
+ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -3463,7 +3512,21 @@
+             eng_surface* ss = &g.surfaces[sampled];
+             u32 src = ss->handle;
+             char letter = 'S';
+-            if (g.be->color_snapshot_rect && eng_sampled_subrect(ss, &t)) {
++            u32 mip_rects[RSX_MAX_TEXTURE_LEVELS][4];
++            u32 mips = 0;
++            if (g.be->color_snapshot_mips && (mips = eng_sampled_mips(ss, &t, mip_rects)) > 0) {
++                const u32 copy = g.be->color_snapshot_mips(g.be->user, ss->handle, mips,
++                                                           (const u32 (*)[4])mip_rects,
++                                                           ss->w, ss->h);
++                if (copy) {
++                    g.reads_mips++;
++                    if (ss->feedback_rect) g.be->texture_release(g.be->user, ss->feedback_rect);
++                    ss->feedback_rect = copy;
++                    src = copy;
++                    letter = 'm';
++                }
++            }
++            if (letter == 'S' && g.be->color_snapshot_rect && eng_sampled_subrect(ss, &t)) {
+                 const u32 copy = g.be->color_snapshot_rect(g.be->user, ss->handle,
+                                                            t.width, t.height, ss->w, ss->h);
+                 if (copy) {
+@@ -4500,6 +4563,8 @@
+             (unsigned long long)g.reads_b_refused, (unsigned long long)g.reads_b_plain);
+     fprintf(stderr, "[rsx engine] overlapping surfaces after %u frames: copies %llu\n",
+             g.frames, (unsigned long long)g.overlap_copies);
++    fprintf(stderr, "[rsx engine] mipmapped surface reads after %u frames: %llu\n",
++            g.frames, (unsigned long long)g.reads_mips);
+     fprintf(stderr, "[rsx engine] draws dropped after %u frames: fetch %llu mixed %llu"
+                     " topology %llu empty %llu target %llu pipeline %llu texture %llu,"
+                     " pipelines %u, memory %llu, shared surfaces %llu, stale siblings %llu\n",
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -347,6 +347,15 @@
+                              u32 src, u32 src_x, u32 src_y, u32 w, u32 h,
+                              u32 dst_full_w, u32 dst_full_h,
+                              u32 src_full_w, u32 src_full_h);
++
++    /* Optional. A mipmapped 2D copy of colour target `surface` (full_w x
++     * full_h guest pixels): level k is the rects[k] = {x, y, w, h} guest
++     * rectangle of it, each level half the one before (at least 1), copied in
++     * command order like color_snapshot. A linear mipmapped texture whose
++     * levels lie inside a colour surface at its pitch. 0 when it cannot; NULL
++     * leaves such a read to the surface itself, as before. Appended last. */
++    u32 (*color_snapshot_mips)(void* user, u32 surface, u32 levels, const u32 (*rects)[4],
++                               u32 full_w, u32 full_h);
+ } rsx_draw_backend;
+ 
+ /* ---- the engine --------------------------------------------------------- */
+--- a/libs/video/rsx_metal_backend.m
++++ b/libs/video/rsx_metal_backend.m
+@@ -2581,6 +2581,7 @@
+      * (eng_color_target_copy): the destination origin and the copied size,
+      * in host texels; copy_wh 0 keeps the snapshot's "the whole of dst". */
+     u32   dst_xy[2], copy_wh[2];
++    u32   dst_level;            /* destination mip level (eng_color_snapshot_mips) */
+     /* Polygon offset in Metal's terms (setDepthBias:slopeScale:clamp:),
+      * dynamic encoder state like the stencil reference. */
+     float depth_bias, depth_slope;
+@@ -3206,7 +3207,7 @@
+     id<MTLTexture> v =
+         [t newTextureViewWithPixelFormat:[t pixelFormat]
+                              textureType:cube ? MTLTextureTypeCube : MTLTextureType2D
+-                                  levels:NSMakeRange(0, 1)
++                                  levels:NSMakeRange(0, [t mipmapLevelCount])
+                                   slices:NSMakeRange(0, cube ? 6 : 1)
+                                  swizzle:MTLTextureSwizzleChannelsMake(
+                                              swizzle_sel(sel[1]), swizzle_sel(sel[2]),
+@@ -3330,6 +3331,46 @@
+     return 1;
+ }
+ 
++/* A mipmapped copy of `levels` rectangles of a colour target, level k from
++ * rects[k] (rsx_draw_backend.color_snapshot_mips), one copy record per level
++ * in command order. Only at the host's own scale (a scaled target is left to
++ * the engine's whole-surface read): each level must be exactly half the one
++ * before, as Metal's chain is. */
++static u32 eng_color_snapshot_mips(void* user, u32 surface, u32 levels, const u32 (*rects)[4],
++                                   u32 full_w, u32 full_h)
++{
++    (void)user;
++    id<MTLTexture> src = eng_obj(surface);
++    if (!src || !rects || levels < 2 || levels > 16 || [src textureType] != MTLTextureType2D ||
++        [src sampleCount] != 1 || [src width] != full_w || [src height] != full_h ||
++        s_eng_rec_count + levels > ENG_MAX_RECORDS) { s_eng_dropped++; return 0; }
++    const u32 w0 = rects[0][2], h0 = rects[0][3];
++    for (u32 k = 0; k < levels; k++) {
++        const u32 lw = MAX(1u, w0 >> k), lh = MAX(1u, h0 >> k);
++        if (rects[k][2] != lw || rects[k][3] != lh ||
++            rects[k][0] + lw > full_w || rects[k][1] + lh > full_h) { s_eng_dropped++; return 0; }
++    }
++    MTLTextureDescriptor* td =
++        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:[src pixelFormat]
++                         width:w0 height:h0 mipmapped:YES];
++    td.mipmapLevelCount = levels;
++    td.storageMode = MTLStorageModePrivate;
++    td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
++    const u32 copy = eng_obj_add([s_dev newTextureWithDescriptor:td]);
++    if (!copy) { s_eng_dropped++; return 0; }
++    for (u32 k = 0; k < levels; k++) {
++        EngRecord* r = &s_eng_rec[s_eng_rec_count++];
++        memset(r, 0, sizeof *r);
++        r->kind = ENG_REC_COLOR_SNAPSHOT;
++        r->rt[0] = surface;
++        r->resolve_dst = copy;
++        r->sc[0] = rects[k][0]; r->sc[1] = rects[k][1];
++        r->copy_wh[0] = rects[k][2]; r->copy_wh[1] = rects[k][3];
++        r->dst_level = k;
++    }
++    return copy;
++}
++
+ /* A cube of the six faces' top-left w x h (full_w x full_h is each whole
+  * face surface, all of one size and format), scaled like
+  * eng_color_snapshot_rect; one copy record per face, sc[2] its slice. */
+@@ -4311,11 +4352,14 @@
+             /* sc[0], sc[1]: the rectangle's origin in the source
+              * (eng_color_snapshot_region); 0, 0 otherwise. sc[2]: the
+              * destination slice, a cube face (eng_color_snapshot_cube). */
+-            const NSUInteger cw = r->copy_wh[0] ? r->copy_wh[0] : (dst ? [dst width] : 0);
+-            const NSUInteger ch = r->copy_wh[0] ? r->copy_wh[1] : (dst ? [dst height] : 0);
++            const NSUInteger lw = dst ? MAX((NSUInteger)1, [dst width] >> r->dst_level) : 0;
++            const NSUInteger lh = dst ? MAX((NSUInteger)1, [dst height] >> r->dst_level) : 0;
++            const NSUInteger cw = r->copy_wh[0] ? r->copy_wh[0] : lw;
++            const NSUInteger ch = r->copy_wh[0] ? r->copy_wh[1] : lh;
+             if (!src || !dst || r->sc[0] + cw > [src width] ||
+                 r->sc[1] + ch > [src height] || [src pixelFormat] != [dst pixelFormat] ||
+-                r->dst_xy[0] + cw > [dst width] || r->dst_xy[1] + ch > [dst height] ||
++                r->dst_xy[0] + cw > lw || r->dst_xy[1] + ch > lh ||
++                r->dst_level >= [dst mipmapLevelCount] ||
+                 r->sc[2] >= ([dst textureType] == MTLTextureTypeCube ? 6u : 1u)) {
+                 /* The copy is already bound to its draw: it is sampled blank.
+                  * The snapshot calls check the same bounds when they record,
+@@ -4335,7 +4379,7 @@
+             [copy copyFromTexture:src sourceSlice:0 sourceLevel:0
+                    sourceOrigin:MTLOriginMake(r->sc[0], r->sc[1], 0)
+                      sourceSize:MTLSizeMake(cw, ch, 1)
+-                      toTexture:dst destinationSlice:r->sc[2] destinationLevel:0
++                      toTexture:dst destinationSlice:r->sc[2] destinationLevel:r->dst_level
+               destinationOrigin:MTLOriginMake(r->dst_xy[0], r->dst_xy[1], 0)];
+             [copy endEncoding];
+             continue;
+@@ -5055,6 +5099,7 @@
+     .color_snapshot_rect  = eng_color_snapshot_rect,
+     .color_snapshot_region = eng_color_snapshot_region,
+     .color_target_copy = eng_color_target_copy,
++    .color_snapshot_mips = eng_color_snapshot_mips,
+     .color_snapshot_cube   = eng_color_snapshot_cube,
+     .depth_as_color       = eng_depth_as_color,
+     .pipeline_create      = eng_pipeline_create,
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -23,6 +23,8 @@
+ typedef struct { u32 dst, dx, dy, src, sx, sy, w, h; } ovl_copy;
+ static ovl_copy ovl[16]; static unsigned n_ovl;
+ static int ovl_copy_fn(void* user,u32 dst,u32 dx,u32 dy,u32 src,u32 sx,u32 sy,u32 w,u32 h,u32 dfw,u32 dfh,u32 sfw,u32 sfh){(void)user;(void)dfw;(void)dfh;(void)sfw;(void)sfh;if(n_ovl<16)ovl[n_ovl]=(ovl_copy){dst,dx,dy,src,sx,sy,w,h};n_ovl++;return 1;}
++static unsigned n_mips_calls; static u32 mips_levels, mips_src, mips_rects[16][4];
++static u32 snap_mips(void* user,u32 src,u32 levels,const u32 (*rects)[4],u32 fw,u32 fh){(void)user;(void)fw;(void)fh;n_mips_calls++;mips_src=src;mips_levels=levels;memcpy(mips_rects,rects,sizeof(u32)*4*(levels<16?levels:16));return stub_handle();}
+ static u32 slot_handle(void){u32 tr[4];eng_current_target_set(tr);return g.surfaces[tr[0]].handle;}
+ static u32 snap_cube(void* user,const u32 faces[6],u32 w,u32 h,u32 fw,u32 fh){(void)user;(void)h;(void)fh;cube_copies++;memcpy(cube_faces,faces,sizeof cube_faces);cube_w=w;cube_fw=fw;return stub_handle();}
+ static char a2c_ps[65536];
+@@ -320,4 +322,17 @@
+   int ok=n_ovl==5;for(u32 k=1;k<6&&k<=n_ovl;k++)ok&=ovl[k-1].dst==tall&&ovl[k-1].dx==1&&ovl[k-1].dy==k*529u+1u&&ovl[k-1].w==256&&ovl[k-1].h==256&&ovl[k-1].sx==1&&ovl[k-1].sy==1;
+   if(!ok)fprintf(stderr,"n_ovl %u first dst %u dx %u dy %u w %u h %u\n",n_ovl,ovl[0].dst,ovl[0].dx,ovl[0].dy,ovl[0].w,ovl[0].h);
+   T(ok,"faces 1-5 reach the whole target at k*529+1");down();}
++ /* A linear mipmapped texture at a surface's own address and pitch reads its levels from the
++  * surface, level k sum(h_j) rows down (0090): GT6's showroom floor samples 512x256 of a
++  * 512x512 target, ten levels, its blurred levels drawn below level 0; bound as the whole
++  * surface (S) the floor read the black right of each level. */
++ {up();n_mips_calls=0;feedback_backend.color_snapshot_mips=snap_mips;m(M_TEX_UNIT+0x0C,0);
++  m(M_COLOR_A_PITCH,2048);m(M_SURFACE_CLIP_H,512u<<16);m(M_SURFACE_CLIP_V,512u<<16);draw_triangle();const u32 surf=slot_handle();
++  m(M_COLOR_A_OFFSET,0x200000);bind_texture_unit(RSX_LOCATION_LOCAL,0x40000);
++  m(M_TEX_UNIT+4,1|TEX_BORDER_COLOR|(2<<4)|(0xA5<<8)|(10u<<16));m(M_TEX_UNIT+0x18,(512u<<16)|256u);m(0x1840,2048);draw_triangle();
++  T(n_mips_calls==1&&mips_src==surf&&mips_levels==10&&s_bind_src[0]=='m',"a ten-level 512x256 texture in a 512x512 surface binds a mipmapped copy of its levels");
++  T(mips_rects[0][0]==0&&mips_rects[0][1]==0&&mips_rects[0][2]==512&&mips_rects[0][3]==256&&mips_rects[1][1]==256&&mips_rects[1][2]==256&&mips_rects[1][3]==128&&mips_rects[2][1]==384&&mips_rects[2][2]==128&&mips_rects[9][1]==511&&mips_rects[9][2]==1&&mips_rects[9][3]==1,"level k is sum(h_j) rows down at the pitch, half the size");
++  m(M_TEX_UNIT+4,1|TEX_BORDER_COLOR|(2<<4)|(0xA5<<8)|(1u<<16));draw_triangle();T(n_mips_calls==1&&s_bind_src[0]=='S',"one level keeps the surface read as before");
++  m(M_TEX_UNIT+4,1|TEX_BORDER_COLOR|(2<<4)|(0xA5<<8)|(10u<<16));m(M_TEX_UNIT+0x18,(512u<<16)|512u);draw_triangle();T(n_mips_calls==1&&s_bind_src[0]=='S',"levels that run past the surface's rows are not read from it");
++  feedback_backend.color_snapshot_mips=NULL;m(M_TEX_UNIT+0x18,(512u<<16)|256u);draw_triangle();T(n_mips_calls==1&&s_bind_src[0]=='S',"without the backend call the surface is read as before");down();}
+  free(vm_base);printf("engine feedback checks=%u failures=%u\n",checks,failures);return failures?1:0;}

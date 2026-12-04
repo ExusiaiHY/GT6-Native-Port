@@ -1,0 +1,957 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] SPU sections under the lock-line lock never wait on a
+ title's pager; 327 marks pages in a safe order; PAMF reader stream table
+
+Upstream: not yet submitted; written to be upstreamed (generic, no title names)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0070)
+
+What (1): since patch 0070 an SPU access to an unmapped page of a page-fault
+area (lv2 327) faults to the title's pager and waits for its map. Four SPU
+paths make that access while holding the process-wide lock-line lock: SDCRZ's
+memset, a PUT over a reserved line, the GETLLAR slow path and PUTLLC/PUTLLUC.
+A pager that needs the lock before it maps (a reservation or a coherent store
+on its way, an SPURS job finishing) would then wait on the SPU and the SPU on
+the pager. spu_lockline_lock_resident(ea, size) touches such pages first,
+outside the lock (the fault resolves there), takes the lock, and checks again;
+a page the pager unmapped in between is touched again with the lock dropped.
+327 installs the page test (spu_pf_unmapped_hook); without an armed area it is
+spu_lockline_lock().
+What (2): 327 now publishes the area (handler, end) before it marks its pages
+for the SPU DMA guard, and makes the pages inaccessible last, so no DMA can
+commit a page in between and no fault meets an unpublished area; the guard
+and 327 set the bitmap's bits atomically. The 198 comment now says what an
+SPU thread's fault does here: it waits as a thread with no PPU identity and
+goes on once the page is mapped (lv2 resumes it at the pager's 198); right for
+a pager that maps only filled pages.
+What (3): the PAMF reader reads the file's real stream table (the one group's
+stream count at 0x87, 48-byte stream headers from 0x88: coding type, stream_id,
+private_stream_id, EP offset and count, 32 coding-specific bytes; coding types
+0x1B AVC, 0x02 M2V, 0xDC ATRAC3plus, 0x80 LPCM, 0x81 AC3, 0xDD user data):
+Initialize, GetNumberOfStreams, GetNumberOfSpecificStreams (VIDEO and AUDIO
+count every stream of their kind), GetStreamInfo (the SDK's big-endian
+CellPamfAvcInfo, and the ATRAC3plus/AC3/LPCM infos; M2V not yet), and the new
+GetStreamTypeAndChannel and GetEsFilterId (both were unresolved imports that
+answered CELL_OK writing nothing); the presentation times and mux rate bound
+come from the sequence info. They answered 0 streams for a real movie. EPs and
+SetStreamWithTypeAndChannel are still on ps3recomp's invented layout.
+Reference: lv2's page-fault notification and libpamf's reader as RPCS3 models
+them (Utilities/Thread.cpp; Emu/Cell/Modules/cellPamf.cpp and cellPamf.h,
+read as a reference; GPL code, nothing copied).
+Tests: tests/test_spu_lockline_page_fault.c (tools/test_spu_lockline_page_fault.py):
+a section that faults under the plain lock never finishes when the pager
+takes the lock before mapping (the hazard, killed by its alarm); with
+spu_lockline_lock_resident it finishes and reads the pager's data.
+tests/test_pamf_header_dmux.c: stream counts, VIDEO/AUDIO, times, mux rate,
+AVC and ATRAC3plus stream info, type and channel and ES filter ids of a
+synthetic three-stream header (failed first on the old reader).
+diff --git a/libs/codec/cellPamf.c b/libs/codec/cellPamf.c
+--- a/libs/codec/cellPamf.c
++++ b/libs/codec/cellPamf.c
+@@ -47,7 +47,16 @@
+ #define PAMF_MIN_HEADER_SIZE      0x2C
+ 
+ /* Stream descriptor size (fixed 24 bytes per descriptor) */
+-#define PAMF_STREAM_DESC_SIZE     24
++/* The stream table on the real layout (patch 0071; offsets as libpamf reads
++ * them, RPCS3's cellPamf.h as the reference): the sequence info at 0x50, its one
++ * grouping period at 0x70, its one group at 0x82 (stream count at 0x87), and
++ * the group's 48-byte stream headers from 0x88, each starting with the stream's
++ * coding type (0x1B AVC, 0x02 M2V, 0xDC ATRAC3plus, 0x80 LPCM, 0x81 AC3, 0xDD
++ * user data). */
++#define PAMF_SEQ_MUX_RATE         0x62   /* mux_rate_bound, 50-byte units */
++#define PAMF_OFF_GROUP_STREAMS    0x87
++#define PAMF_OFF_STREAM_HEADERS   0x88
++#define PAMF_STREAM_DESC_SIZE     48
+ 
+ /* Raw stream type values in the PAMF file (different from SDK constants!) */
+ #define PAMF_RAW_TYPE_AVC         1
+@@ -81,19 +90,29 @@
+ /* ---------------------------------------------------------------------------
+  * Raw-type to SDK-type conversion
+  * -----------------------------------------------------------------------*/
+-static s32 raw_type_to_sdk(u8 rawType)
++static s32 raw_type_to_sdk(u8 codingType)
+ {
+-    switch (rawType) {
+-    case PAMF_RAW_TYPE_AVC:        return CELL_PAMF_STREAM_TYPE_AVC;
+-    case PAMF_RAW_TYPE_M2V:        return CELL_PAMF_STREAM_TYPE_M2V;
+-    case PAMF_RAW_TYPE_ATRAC3PLUS: return CELL_PAMF_STREAM_TYPE_ATRAC3PLUS;
+-    case PAMF_RAW_TYPE_AC3:        return CELL_PAMF_STREAM_TYPE_AC3;
+-    case PAMF_RAW_TYPE_LPCM:       return CELL_PAMF_STREAM_TYPE_PAMF_LPCM;
+-    case PAMF_RAW_TYPE_USERDATA:   return CELL_PAMF_STREAM_TYPE_USER_DATA;
+-    default:                       return -1;
++    switch (codingType) {
++    case 0x1B: return CELL_PAMF_STREAM_TYPE_AVC;
++    case 0x02: return CELL_PAMF_STREAM_TYPE_M2V;
++    case 0xDC: return CELL_PAMF_STREAM_TYPE_ATRAC3PLUS;
++    case 0x81: return CELL_PAMF_STREAM_TYPE_AC3;
++    case 0x80: return CELL_PAMF_STREAM_TYPE_PAMF_LPCM;
++    case 0xDD: return CELL_PAMF_STREAM_TYPE_USER_DATA;
++    default:   return -1;
+     }
+ }
+ 
++/* libpamf's VIDEO (20) and AUDIO (21) count every stream of that kind. */
++static int pamf_same_type(s32 sdkType, u8 asked)
++{
++    if (sdkType < 0) return 0;
++    if (asked == 20) return sdkType == CELL_PAMF_STREAM_TYPE_AVC || sdkType == CELL_PAMF_STREAM_TYPE_M2V;
++    if (asked == 21) return sdkType == CELL_PAMF_STREAM_TYPE_ATRAC3PLUS || sdkType == CELL_PAMF_STREAM_TYPE_AC3 ||
++                            sdkType == CELL_PAMF_STREAM_TYPE_PAMF_LPCM;
++    return sdkType == (s32)asked;
++}
++
+ /* ---------------------------------------------------------------------------
+  * Reader state lives HOST-side, keyed by the guest EA.
+  *
+@@ -156,20 +175,22 @@
+ 
+     reader->pamfAddr = pamfAddr;
+     reader->pamfSize = pamfSize;
+-    reader->dataOffset = be32(base + PAMF_OFF_DATA_OFFSET);
+-    reader->dataSize = be32(base + PAMF_OFF_DATA_SIZE);
+-    reader->streamTableOffset = be32(base + PAMF_OFF_STREAM_TABLE);
+-    reader->numStreams = (u8)be16(base + PAMF_OFF_NUM_STREAMS);
++    /* Sizes in 2048-byte units (0x08 header, 0x0C data); the stream table of
++     * the first (only) group (patch 0071). */
++    reader->dataOffset = be32(base + PAMF_OFF_DATA_OFFSET) * 2048u;
++    reader->dataSize = be32(base + PAMF_OFF_DATA_SIZE) * 2048u;
++    reader->streamTableOffset = PAMF_OFF_STREAM_HEADERS;
++    reader->numStreams = pamfSize > PAMF_OFF_GROUP_STREAMS ? base[PAMF_OFF_GROUP_STREAMS] : 0;
++    if (pamfSize < PAMF_OFF_STREAM_HEADERS + (u32)reader->numStreams * PAMF_STREAM_DESC_SIZE)
++        reader->numStreams = 0;
+     reader->currentStream = 0;
+     reader->currentEP = 0;
+ 
+-    u32 muxRate = be32(base + PAMF_OFF_MUX_RATE);
++    u32 muxRate = be32(base + PAMF_SEQ_MUX_RATE);
+ 
+-    printf("[cellPamf] PAMF v%08X: %u streams, dataOffset=0x%X, dataSize=%u, "
+-           "streamTableOff=0x%X, muxRate=%u\n",
++    printf("[cellPamf] PAMF v%08X: %u streams, header %u bytes, data %u bytes, mux rate bound %u\n",
+            be32(base + PAMF_OFF_VERSION),
+-           reader->numStreams, reader->dataOffset, reader->dataSize,
+-           reader->streamTableOffset, muxRate);
++           reader->numStreams, reader->dataOffset, reader->dataSize, muxRate);
+ 
+     /* Log each stream descriptor */
+     for (u32 i = 0; i < reader->numStreams; i++) {
+@@ -191,7 +212,9 @@
+         return (s32)CELL_PAMF_ERROR_INVALID_ARG;
+ 
+     const u8* base = (const u8*)reader->pamfAddr;
+-    vm_write64((u32)(uintptr_t)startTime, (u64)be32(base + PAMF_OFF_PRESENT_START));
++    /* CellCodecTimeStamp {upper, lower}: the sequence info's start PTS (0071). */
++    vm_write32((u32)(uintptr_t)startTime, be16(base + 0x56));
++    vm_write32((u32)(uintptr_t)startTime + 4, be32(base + 0x58));
+     return CELL_OK;
+ }
+ 
+@@ -202,7 +225,8 @@
+         return (s32)CELL_PAMF_ERROR_INVALID_ARG;
+ 
+     const u8* base = (const u8*)reader->pamfAddr;
+-    vm_write64((u32)(uintptr_t)endTime, (u64)be32(base + PAMF_OFF_PRESENT_END));
++    vm_write32((u32)(uintptr_t)endTime, be16(base + 0x5C));
++    vm_write32((u32)(uintptr_t)endTime + 4, be32(base + 0x5E));
+     return CELL_OK;
+ }
+ 
+@@ -213,7 +237,7 @@
+         return 0;
+ 
+     const u8* base = (const u8*)reader->pamfAddr;
+-    return be32(base + PAMF_OFF_MUX_RATE);
++    return be32(base + PAMF_SEQ_MUX_RATE);
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -255,7 +279,7 @@
+ 
+     s32 count = 0;
+     for (u32 i = 0; i < reader->numStreams; i++) {
+-        if (get_stream_sdk_type(reader, i) == (s32)streamType)
++        if (pamf_same_type(get_stream_sdk_type(reader, i), streamType))
+             count++;
+     }
+     return count;
+@@ -301,150 +325,121 @@
+     return CELL_OK;
+ }
+ 
+-/* ---------------------------------------------------------------------------
+- * Sample rate / channel lookup helpers for audio descriptors
+- * -----------------------------------------------------------------------*/
+-static u32 audio_sample_rate(u8 code)
+-{
+-    switch (code) {
+-    case 1: return 44100;
+-    case 2: return 48000;
+-    default: return 48000;
+-    }
++/* The current stream's header (patch 0071, the real layout): +0 coding type,
++ * +4 stream_id, +5 private_stream_id, +8 EP offset, +12 EP count, +16 the 32
++ * coding-specific bytes. Type and channel as libpamf maps them: the channel is
++ * the stream_id's low nibble for video, the private_stream_id's for audio and
++ * user data. */
++static s32 pamf_type_channel(const u8* h, u8* type, u8* ch)
++{
++    s32 t = raw_type_to_sdk(h[0]);
++    if (t < 0) return (s32)CELL_PAMF_ERROR_STREAM_NOT_FOUND;
++    *type = (u8)t;
++    *ch = (u8)((t == CELL_PAMF_STREAM_TYPE_AVC || t == CELL_PAMF_STREAM_TYPE_M2V ? h[4] : h[5]) & 0x0F);
++    return CELL_OK;
+ }
+ 
+-static u8 audio_channels(u8 code)
++/* cellPamfReaderGetStreamInfo(reader, info, size): the SDK's info structs,
++ * big-endian (patch 0071). AVC: CellPamfAvcInfo (0x20 bytes) from the stream
++ * header's AVC bytes; ATRAC3plus and AC3: {u32 samplingFrequency code, u8
++ * channels}; LPCM also bitsPerSample. A size too small is INVALID_ARG, a stream
++ * type with no info (user data) INVALID_ARG, an unknown coding type
++ * INVALID_PAMF, as libpamf answers (RPCS3's model, read as a reference). */
++s32 cellPamfReaderGetStreamInfo(CellPamfReader* reader, void* info, u32 infoSize)
+ {
+-    switch (code) {
+-    case 1: return 1;
+-    case 2: return 2;
+-    case 6: return 6;
+-    case 8: return 8;
+-    default: return 2;
++    reader = pamf_host(reader);
++    if (!reader || !info)
++        return (s32)CELL_PAMF_ERROR_INVALID_ARG;
++    const u32 ea = (u32)(uintptr_t)info;
++    const u8* h = get_stream_desc_raw(reader, reader->currentStream);
++    if (!h)
++        return (s32)CELL_PAMF_ERROR_INVALID_ARG;
++    u8 type, ch;
++    if (pamf_type_channel(h, &type, &ch) != CELL_OK)
++        return (s32)CELL_PAMF_ERROR_INVALID_PAMF;
++    const u8* d = h + 16;
++    switch (type) {
++    case CELL_PAMF_STREAM_TYPE_AVC: {
++        if (infoSize < 0x20) return (s32)CELL_PAMF_ERROR_INVALID_ARG;
++        const int vsi = (d[2] >> 6) & 1;
++        vm_write8(ea + 0x00, d[0]);                    /* profileIdc */
++        vm_write8(ea + 0x01, d[1]);                    /* levelIdc */
++        vm_write8(ea + 0x02, (d[2] >> 7) & 1);         /* frameMbsOnlyFlag */
++        vm_write8(ea + 0x03, (u8)vsi);                 /* videoSignalInfoFlag */
++        vm_write8(ea + 0x04, (u8)((d[2] & 0x0F) - 1)); /* frameRateInfo */
++        vm_write8(ea + 0x05, d[3]);                    /* aspectRatioIdc */
++        vm_write16(ea + 0x06, d[3] == 0xFF ? be16(d + 4) : 0);   /* sarWidth */
++        vm_write16(ea + 0x08, d[3] == 0xFF ? be16(d + 6) : 0);   /* sarHeight */
++        vm_write16(ea + 0x0A, (u16)(d[9] * 16));       /* horizontalSize */
++        vm_write16(ea + 0x0C, (u16)(d[11] * 16));      /* verticalSize */
++        vm_write16(ea + 0x0E, be16(d + 12));           /* frameCrop left, right, top, bottom */
++        vm_write16(ea + 0x10, be16(d + 14));
++        vm_write16(ea + 0x12, be16(d + 16));
++        vm_write16(ea + 0x14, be16(d + 18));
++        vm_write8(ea + 0x16, vsi ? (u8)(d[20] >> 5) : 0);          /* videoFormat */
++        vm_write8(ea + 0x17, vsi ? (u8)((d[20] >> 4) & 1) : 0);    /* videoFullRangeFlag */
++        vm_write8(ea + 0x18, vsi ? d[21] : 0);         /* colourPrimaries */
++        vm_write8(ea + 0x19, vsi ? d[22] : 0);         /* transferCharacteristics */
++        vm_write8(ea + 0x1A, vsi ? d[23] : 0);         /* matrixCoefficients */
++        vm_write8(ea + 0x1B, (d[24] >> 7) & 1);        /* entropyCodingModeFlag */
++        vm_write8(ea + 0x1C, (d[24] >> 6) & 1);        /* deblockingFilterFlag */
++        vm_write8(ea + 0x1D, (d[24] >> 4) & 3);        /* minNumSlicePerPictureIdc */
++        vm_write8(ea + 0x1E, d[24] & 3);               /* nfwIdc */
++        vm_write8(ea + 0x1F, d[25]);                   /* maxMeanBitrate */
++        printf("[cellPamf] AVC info: profile %u level %u %ux%u\n", d[0], d[1], d[9] * 16u, d[11] * 16u);
++        return CELL_OK;
+     }
++    case CELL_PAMF_STREAM_TYPE_ATRAC3PLUS:
++    case CELL_PAMF_STREAM_TYPE_AC3:
++        if (infoSize < 8) return (s32)CELL_PAMF_ERROR_INVALID_ARG;
++        vm_write32(ea + 0, d[3] & 0x0F);               /* samplingFrequency (code) */
++        vm_write8(ea + 4, d[2] & 0x0F);                /* numberOfChannels */
++        printf("[cellPamf] %s info: %u channels, frequency code %u\n",
++               type == CELL_PAMF_STREAM_TYPE_AC3 ? "AC3" : "ATRAC3plus", d[2] & 0x0Fu, d[3] & 0x0Fu);
++        return CELL_OK;
++    case CELL_PAMF_STREAM_TYPE_PAMF_LPCM:
++        if (infoSize < 8) return (s32)CELL_PAMF_ERROR_INVALID_ARG;
++        vm_write32(ea + 0, d[3] & 0x0F);
++        vm_write8(ea + 4, d[2] & 0x0F);
++        vm_write16(ea + 6, (u16)(d[4] >> 6));          /* bitsPerSample (code) */
++        return CELL_OK;
++    case CELL_PAMF_STREAM_TYPE_M2V:
++        /* ponytail: CellPamfM2vInfo is not filled yet (no M2V title seen). */
++        return (s32)CELL_PAMF_ERROR_NOT_AVAILABLE;
++    default:
++        return (s32)CELL_PAMF_ERROR_INVALID_ARG;
++    }
+ }
+ 
+-static u8 lpcm_bits(u8 code)
++/* cellPamfReaderGetStreamTypeAndChannel(reader, u8* type, u8* ch) (patch 0071). */
++s32 cellPamfReaderGetStreamTypeAndChannel(CellPamfReader* reader, u8* pType, u8* pCh)
+ {
+-    switch (code) {
+-    case 1: return 16;
+-    case 2: return 24;
+-    default: return 16;
+-    }
++    reader = pamf_host(reader);
++    const u8* h = reader ? get_stream_desc_raw(reader, reader->currentStream) : NULL;
++    if (!h)
++        return (s32)CELL_PAMF_ERROR_INVALID_ARG;
++    u8 type, ch;
++    s32 rc = pamf_type_channel(h, &type, &ch);
++    if (rc != CELL_OK) return rc;
++    if (pType) vm_write8((u32)(uintptr_t)pType, type);
++    if (pCh) vm_write8((u32)(uintptr_t)pCh, ch);
++    return CELL_OK;
+ }
+ 
+-/* ---------------------------------------------------------------------------
+- * Stream info extraction — reads real codec parameters from descriptors
+- *
+- * Stream descriptor layout (24 bytes, big-endian):
+- *   Byte  0:    stream type (raw: 1=AVC, 2=M2V, 3=ATRAC3+, 4=AC3, 5=LPCM)
+- *   Byte  1:    channel index
+- *   For AVC (type 1):
+- *     Byte  2:  profileIdc (66=baseline, 77=main, 100=high)
+- *     Byte  3:  levelIdc
+- *     Byte  4:  frameMbsOnlyFlag (bit 7), videoSignalInfoFlag (bit 6)
+- *     Byte  5:  frameRateCode (upper nibble), aspectRatioIdc (lower nibble)
+- *     Bytes 6-7:   sarWidth  (be16)
+- *     Bytes 8-9:   sarHeight (be16)
+- *     Bytes 14-15:  horizontalSize (be16)
+- *     Bytes 16-17:  verticalSize   (be16)
+- *     Bytes 18-19:  frameCropLeft/Right
+- *     Bytes 20-21:  frameCropTop/Bottom
+- *   For ATRAC3+ (type 3) / AC3 (type 4):
+- *     Byte 10:  channel configuration
+- *     Byte 12:  sample rate code
+- *   For LPCM (type 5):
+- *     Byte 10:  channel configuration
+- *     Byte 11:  bits-per-sample code
+- *     Byte 12:  sample rate code
+- * -----------------------------------------------------------------------*/
+-
+-s32 cellPamfReaderGetStreamInfo(CellPamfReader* reader, void* info, u32 infoSize)
++/* cellPamfReaderGetEsFilterId(reader, CellCodecEsFilterId*) (patch 0071): four
++ * big-endian words, the current stream's stream_id, its private_stream_id, 1
++ * for AVC (else 0), and 0; always CELL_OK, as libpamf. */
++s32 cellPamfReaderGetEsFilterId(CellPamfReader* reader, void* pEsFilterId)
+ {
+     reader = pamf_host(reader);
+-    if (!reader || !info)
++    const u8* h = reader ? get_stream_desc_raw(reader, reader->currentStream) : NULL;
++    if (!h || !pEsFilterId)
+         return (s32)CELL_PAMF_ERROR_INVALID_ARG;
+-
+-    info = GUEST_PTR(info, void*);
+-    /* ponytail: the CellPamf*Info structs below are filled host-endian.
+-     * Their u8 fields are already right; the u16/u32 ones (horizontalSize,
+-     * samplingFreq, ...) still need a swap if a title ever reads them. */
+-    const u8* desc = get_stream_desc_raw(reader, reader->currentStream);
+-    if (!desc)
+-        return (s32)CELL_PAMF_ERROR_STREAM_NOT_FOUND;
+-
+-    s32 sdkType = raw_type_to_sdk(desc[0]);
+-
+-    switch (sdkType) {
+-    case CELL_PAMF_STREAM_TYPE_AVC:
+-        if (infoSize >= sizeof(CellPamfAvcInfo)) {
+-            CellPamfAvcInfo* avc = (CellPamfAvcInfo*)info;
+-            memset(avc, 0, sizeof(*avc));
+-            avc->profileIdc            = desc[2];
+-            avc->levelIdc              = desc[3];
+-            avc->frameMbsOnlyFlag      = (desc[4] >> 7) & 1;
+-            avc->videoSignalInfoFlag   = (desc[4] >> 6) & 1;
+-            avc->frameRateCode         = (desc[5] >> 4) & 0x0F;
+-            avc->aspectRatioIdc        = desc[5] & 0x0F;
+-            avc->sarWidth              = be16(desc + 6);
+-            avc->sarHeight             = be16(desc + 8);
+-            avc->horizontalSize        = be16(desc + 14);
+-            avc->verticalSize          = be16(desc + 16);
+-            avc->frameCropLeftOffset   = desc[18];
+-            avc->frameCropRightOffset  = desc[19];
+-            avc->frameCropTopOffset    = desc[20];
+-            avc->frameCropBottomOffset = desc[21];
+-
+-            printf("[cellPamf] AVC info: profile=%u level=%u %ux%u "
+-                   "frameRate=%u aspect=%u\n",
+-                   avc->profileIdc, avc->levelIdc,
+-                   avc->horizontalSize, avc->verticalSize,
+-                   avc->frameRateCode, avc->aspectRatioIdc);
+-        }
+-        break;
+-
+-    case CELL_PAMF_STREAM_TYPE_ATRAC3PLUS:
+-        if (infoSize >= sizeof(CellPamfAtrac3plusInfo)) {
+-            CellPamfAtrac3plusInfo* at3 = (CellPamfAtrac3plusInfo*)info;
+-            memset(at3, 0, sizeof(*at3));
+-            at3->numberOfChannels  = audio_channels(desc[10]);
+-            at3->samplingFrequency = audio_sample_rate(desc[12]);
+-
+-            printf("[cellPamf] ATRAC3+ info: %u ch, %u Hz\n",
+-                   at3->numberOfChannels, at3->samplingFrequency);
+-        }
+-        break;
+-
+-    case CELL_PAMF_STREAM_TYPE_PAMF_LPCM:
+-        if (infoSize >= sizeof(CellPamfLpcmInfo)) {
+-            CellPamfLpcmInfo* lpcm = (CellPamfLpcmInfo*)info;
+-            memset(lpcm, 0, sizeof(*lpcm));
+-            lpcm->numberOfChannels  = audio_channels(desc[10]);
+-            lpcm->bitsPerSample     = lpcm_bits(desc[11]);
+-            lpcm->samplingFrequency = audio_sample_rate(desc[12]);
+-
+-            printf("[cellPamf] LPCM info: %u ch, %u Hz, %u bits\n",
+-                   lpcm->numberOfChannels, lpcm->samplingFrequency,
+-                   lpcm->bitsPerSample);
+-        }
+-        break;
+-
+-    case CELL_PAMF_STREAM_TYPE_AC3:
+-        if (infoSize >= sizeof(CellPamfAc3Info)) {
+-            CellPamfAc3Info* ac3 = (CellPamfAc3Info*)info;
+-            memset(ac3, 0, sizeof(*ac3));
+-            ac3->numberOfChannels  = audio_channels(desc[10]);
+-            ac3->samplingFrequency = audio_sample_rate(desc[12]);
+-
+-            printf("[cellPamf] AC3 info: %u ch, %u Hz\n",
+-                   ac3->numberOfChannels, ac3->samplingFrequency);
+-        }
+-        break;
+-
+-    default:
+-        return (s32)CELL_PAMF_ERROR_NOT_AVAILABLE;
+-    }
+-
++    const u32 ea = (u32)(uintptr_t)pEsFilterId;
++    vm_write32(ea + 0, h[4]);
++    vm_write32(ea + 4, h[5]);
++    vm_write32(ea + 8, h[0] == 0x1B);
++    vm_write32(ea + 12, 0);
+     return CELL_OK;
+ }
+ 
+diff --git a/libs/codec/cellPamf.h b/libs/codec/cellPamf.h
+--- a/libs/codec/cellPamf.h
++++ b/libs/codec/cellPamf.h
+@@ -137,6 +137,8 @@
+ s32 cellPamfReaderSetStreamWithIndex(CellPamfReader* reader, u32 streamIndex);
+ s32 cellPamfReaderGetStreamInfo(CellPamfReader* reader, void* info, u32 infoSize);
+ s32 cellPamfReaderGetStreamIndex(CellPamfReader* reader);
++s32 cellPamfReaderGetStreamTypeAndChannel(CellPamfReader* reader, u8* pType, u8* pCh);
++s32 cellPamfReaderGetEsFilterId(CellPamfReader* reader, void* pEsFilterId);
+ 
+ /* Stream type queries */
+ s32 cellPamfStreamTypeToEsFilterId(u8 streamType, u8 streamIndex,
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -726,7 +726,7 @@
+          * spu_coh_reserve_fast). Anything else takes the lock as before. */
+         const int llar_fast = spu_coh_reserve_fast(ctx, ea);
+         if (!llar_fast) {
+-            spu_lockline_lock();
++            spu_lockline_lock_resident(ea & ~127u, MFC_ATOMIC_LINE);   /* 0071: fault before the lock */
+             /* Tell the PPU store paths this line is live, so a store into it goes
+              * through the lock and raises SPU_EVENT_LR here instead of landing
+              * unannounced. Nothing else about this transaction changes. */
+@@ -844,7 +844,7 @@
+         { extern uint32_t g_barrier_sync_watch;
+           uint32_t b = g_barrier_sync_watch;
+           if (b && (ea & ~127u) == (b & ~127u)) g_spu_putllc_sync_hit++; }
+-        spu_lockline_lock();
++        spu_lockline_lock_resident(ea & ~127u, MFC_ATOMIC_LINE);   /* 0071 */
+         if (ctx->resv_valid && ctx->resv_ea == ea &&
+             memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) == 0) {
+             { extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
+@@ -943,7 +943,7 @@
+ 
+     case MFC_PUTLLUC_CMD:
+     case MFC_PUTQLLUC_CMD:
+-        spu_lockline_lock();
++        spu_lockline_lock_resident(ea & ~127u, MFC_ATOMIC_LINE);   /* 0071 */
+         { extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
+           spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC"); }
+         memcpy(mem, ls, MFC_ATOMIC_LINE);              /* unconditional store */
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -104,6 +104,36 @@
+ }
+ void spu_lockline_unlock(void) { if (pthread_mutex_unlock(&g_lockline)) abort(); }
+ #endif
++
++/* Page-fault areas and the lock-line lock (patch 0071). Since patch 0070 an
++ * SPU access to an unmapped page of a page-fault area faults to the title's
++ * pager and waits there; done under the lock-line lock, that wait would hold
++ * the lock the pager's own reservations and coherent stores need. */
++int (*volatile spu_pf_unmapped_hook)(uint32_t addr);
++extern uint8_t* vm_base;
++static int spu_range_unmapped(uint32_t ea, uint32_t size, int touch)
++{
++    int (*h)(uint32_t) = spu_pf_unmapped_hook;
++    if (!h || !size || !vm_base) return 0;
++    int any = 0;
++    const uint64_t end = (uint64_t)ea + size;
++    for (uint64_t p = ea; p < end; p = (p | 0xFFFFull) + 1u) {
++        if (h((uint32_t)p)) {
++            any = 1;
++            if (touch) (void)*(volatile uint8_t*)(vm_base + (uint32_t)p);   /* faults to the pager */
++        }
++    }
++    return any;
++}
++void spu_lockline_lock_resident(uint32_t ea, uint32_t size)
++{
++    for (;;) {
++        spu_range_unmapped(ea, size, 1);
++        spu_lockline_lock();
++        if (!spu_range_unmapped(ea, size, 0)) return;
++        spu_lockline_unlock();
++    }
++}
+ 
+ /* ===========================================================================
+  * The reserved-line bitmap
+diff --git a/runtime/spu/spu_coherency.h b/runtime/spu/spu_coherency.h
+--- a/runtime/spu/spu_coherency.h
++++ b/runtime/spu/spu_coherency.h
+@@ -43,6 +43,21 @@
+ void spu_lockline_lock(void);
+ void spu_lockline_unlock(void);
+ 
++/* The lock-line lock for a section that reads or writes guest [ea, ea+size).
++ * A page of a page-fault area (lv2 327) that is not mapped yet is touched
++ * first, outside the lock: the touch faults to the title's pager and waits for
++ * its map there, so the section itself never waits on the pager while it holds
++ * the lock (a pager that needs the lock -- any reservation or coherent store
++ * on its way -- would otherwise wait for ever). Under the lock the range is
++ * checked again; a page the pager unmapped in between is touched again with
++ * the lock dropped. Without a page-fault area this is spu_lockline_lock(). */
++void spu_lockline_lock_resident(uint32_t ea, uint32_t size);
++
++/* Set by lv2 327 (runtime/syscalls/sys_mmapper_pf.c) to ps3_pf_page_unmapped:
++ * nonzero when the guest page holding addr is in a page-fault area and not
++ * mapped. NULL until a title arms an area. */
++extern int (*volatile spu_pf_unmapped_hook)(uint32_t addr);
++
+ /* Mark `ea`'s 128-byte line as SPU-reserved and remember `ctx` as a possible
+  * reservation holder. Called from the SPU's GETLLAR with the lock held.
+  *
+@@ -71,7 +86,7 @@
+ /* Remove a context from the reserving set. MUST be called before a
+  * transient (stack-allocated) spu_context goes out of scope. */
+ void spu_coh_unregister(spu_context* ctx);
+-void spu_coh_forget_range(uintptr_t lo, uintptr_t hi);  /* thread exit */
++void spu_coh_forget_range(uintptr_t lo, uintptr_t hi);  /* thread exit */
+ /* As above, but leaves `self`'s own reservation alone: an SPU's own MFC
+  * write does not cost it its reservation on hardware. */
+ void spu_coh_notify_write_except(uint32_t ea, const void* self);
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -69,7 +69,7 @@
+           } else if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) {
+               return 0;
+           }
+-          g_vm_page_bitmap[pg[i] >> 3] |= (uint8_t)(1u << (pg[i] & 7));
++          __atomic_fetch_or(&g_vm_page_bitmap[pg[i] >> 3], (uint8_t)(1u << (pg[i] & 7)), __ATOMIC_RELAXED);   /* 0071: lv2 327 sets bits too */
+       }
+     }
+     return 1;
+@@ -196,7 +196,8 @@
+          * cannot detect that a peer's reservation was lost. Issuer exclusion
+          * follows the existing plain-MFC-write model; issuer reservation
+          * behavior for storage controls is not separately modeled here. */
+-        spu_lockline_lock();
++        { extern void spu_lockline_lock_resident(uint32_t, uint32_t);
++          spu_lockline_lock_resident((uint32_t)ea, size); }   /* 0071: never wait on a pager under the lock */
+         memset(vm_base + (uint32_t)ea, 0, size);
+         for (uint32_t offset = 0; offset < size; offset += 128u)
+             spu_coh_notify_write_except((uint32_t)ea + offset, spu);
+@@ -677,6 +678,7 @@
+             extern void spu_coh_notify_write(uint32_t);
+             extern void spu_coh_notify_write_except(uint32_t, const void*);
+             extern void spu_lockline_lock(void);
++            extern void spu_lockline_lock_resident(uint32_t, uint32_t);
+             extern void spu_lockline_unlock(void);
+             extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
+             spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
+@@ -700,7 +702,7 @@
+                     else memcpy(ea_ptr + lo, ls_ptr + lo, hi - lo);
+                     if (a == a1) break;
+                 }
+-                spu_lockline_lock();
++                spu_lockline_lock_resident((uint32_t)ea, size);   /* 0071 */
+                 i = 0;
+                 for (uint32_t a = a0; ; a += 128u, i++) {
+                     const uint32_t lo = a > ea32 ? a - ea32 : 0u;
+@@ -715,7 +717,7 @@
+                 }
+                 spu_lockline_unlock();
+             } else if (span_reserved) {
+-                spu_lockline_lock();
++                spu_lockline_lock_resident((uint32_t)ea, size);   /* 0071 */
+                 memcpy(ea_ptr, ls_ptr, size);
+                 for (uint32_t a = a0; ; a += 128u) {
+                     if (spu_coh_is_reserved(a)) spu_coh_notify_write_except(a, spu);
+diff --git a/runtime/syscalls/sys_mmapper_pf.c b/runtime/syscalls/sys_mmapper_pf.c
+--- a/runtime/syscalls/sys_mmapper_pf.c
++++ b/runtime/syscalls/sys_mmapper_pf.c
+@@ -50,6 +50,7 @@
+ #include "sys_event.h"
+ #include "../memory/vm.h"
+ #include "../platform/win32_compat.h"
++#include "../spu/spu_coherency.h"   /* spu_pf_unmapped_hook (0071) */
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -468,8 +469,13 @@
+         if (o->size && o->mapped_at >= rs && o->mapped_at < re)
+             for (uint32_t p = 0; p < o->size; p += MM_PAGE) slot->mapped[(o->mapped_at - rs + p) / MM_PAGE] = 1;
+     }
+-    for (uint32_t p = 0; p < pages; p++)
+-        if (!slot->mapped[p]) host_protect(rs + p * MM_PAGE, MM_PAGE, 0);
++    /* Order (patch 0071, batch 12 review M-2): publish the area (its handler,
++     * then its end) first, so a fault on any page below finds it; then mark the
++     * pages for the SPU DMA guard; only then make them inaccessible, so the guard
++     * can no longer commit one of them in between. */
++    if (!s_veh_installed) { s_veh_installed = 1; AddVectoredExceptionHandler(1, pf_veh); }
++    g_evt_queue_destroy_hook = ps3_pf_queue_destroyed;
++    __atomic_store_n(&slot->end, re, __ATOMIC_RELEASE);
+     /* The SPU DMA guard (mfc_ea_range_committed, spu/spu_dma.h) commits a page it
+      * finds reserved, and an inaccessible page reads back as reserved: an SPU's PUT
+      * into an unmapped page here made it accessible with nothing mapped, so the pager
+@@ -478,12 +484,16 @@
+      * guard: its copy then touches the page like any host access, which faults to
+      * the pager below (a thread with no PPU identity, D52) and waits for the map.
+      * lv2 suspends an SPU thread whose DMA meets an unmapped page of such an area
+-     * and tells the pager the same way (with the SPU type; see D52's departure). */
++     * and tells the pager the same way (with the SPU type; see D52's departure).
++     * The guard sets bits concurrently, so both sides set them atomically. */
+     for (uint32_t pg = rs >> 16; pg < (uint32_t)(((uint64_t)re + 0xFFFFu) >> 16); pg++)
+-        g_vm_page_bitmap[pg >> 3] |= (unsigned char)(1u << (pg & 7));
+-    if (!s_veh_installed) { s_veh_installed = 1; AddVectoredExceptionHandler(1, pf_veh); }
+-    g_evt_queue_destroy_hook = ps3_pf_queue_destroyed;
+-    __atomic_store_n(&slot->end, re, __ATOMIC_RELEASE);
++        __atomic_fetch_or(&g_vm_page_bitmap[pg >> 3], (unsigned char)(1u << (pg & 7)), __ATOMIC_RELAXED);
++    /* SPU sections under the lock-line lock touch such a page before taking the
++     * lock (spu_lockline_lock_resident, patch 0071), so they never wait on the
++     * pager while holding it. */
++    spu_pf_unmapped_hook = ps3_pf_page_unmapped;
++    for (uint32_t p = 0; p < pages; p++)
++        if (!slot->mapped[p]) host_protect(rs + p * MM_PAGE, MM_PAGE, 0);
+     mm_unlock();
+     fprintf(stderr, "[pf] page-fault notification for 0x%08X-0x%08X -> queue %u\n", rs, re, qid);
+     return CELL_OK;
+@@ -571,8 +581,13 @@
+     }
+ }
+ 
+-/* lv2 198: sys_spu_thread_recover_page_fault(u32 id). No SPU thread is ever
+- * suspended on a page fault here (see the header comment). */
++/* lv2 198: sys_spu_thread_recover_page_fault(u32 id). An SPU thread's access to
++ * an unmapped page of an area does wait here (since patch 0070), but as a thread
++ * with no PPU identity: its event carries the PPU type under a host fault id, the
++ * pager answers it with 57, and the thread goes on as soon as the page is mapped,
++ * not at the pager's recover call as lv2 resumes an SPU thread. That is right for
++ * a pager that maps a page only once it is filled (Gran Turismo 6's fills a
++ * staging page first). No SPU thread id is ever suspended, so 198 has none. */
+ int64_t sys_spu_thread_recover_page_fault(ppu_context* ctx)
+ {
+     (void)ctx;
+diff --git a/tests/test_mmapper_page_fault.c b/tests/test_mmapper_page_fault.c
+--- a/tests/test_mmapper_page_fault.c
++++ b/tests/test_mmapper_page_fault.c
+@@ -31,6 +31,8 @@
+ void ppu_dump_guest_stack(ppu_context* c, const char* t) { (void)c; (void)t; }
+ /* runtime/spu/spu_vm_pagemap.c: the SPU DMA guard's committed-page cache (spu_dma.h). */
+ unsigned char g_vm_page_bitmap[65536 / 8];
++/* runtime/spu/spu_coherency.c: the lock-line page hook 327 installs (patch 0071). */
++int (*volatile spu_pf_unmapped_hook)(uint32_t addr);
+ static int dma_known(uint32_t a) { return (g_vm_page_bitmap[(a >> 16) >> 3] >> ((a >> 16) & 7)) & 1; }
+ 
+ /* The port's vectored-handler shim, reduced to the one handler under test. */
+diff --git a/tests/test_pamf_header_dmux.c b/tests/test_pamf_header_dmux.c
+--- a/tests/test_pamf_header_dmux.c
++++ b/tests/test_pamf_header_dmux.c
+@@ -128,6 +128,66 @@
+         CHECK(vm_base[handle] == 0xAA, "Open2 writes no handle");
+     }
+ 
++    {   /* Patch 0071: the reader counts the streams of the real stream table:
++         * sequence info 0x50, grouping period 0x70, group 0x82 (count at 0x87),
++         * 48-byte stream headers from 0x88 starting with the coding type. A
++         * synthetic movie: one AVC and two ATRAC3plus streams, PTS 89310-24888030. */
++        make_header();
++        be32w(HDR + 0x58, 89310); be32w(HDR + 0x5E, 24888030); be32w(HDR + 0x62, 120000);
++        vm_base[HDR + 0x6F] = 1;                 /* one grouping period */
++        vm_base[HDR + 0x81] = 1;                 /* one group */
++        vm_base[HDR + 0x87] = 3;                 /* three streams */
++        vm_base[HDR + 0x88] = 0x1B; vm_base[HDR + 0x88 + 48] = 0xDC; vm_base[HDR + 0x88 + 96] = 0xDC;
++        const uint32_t rd = 0x60000;
++        CellPamfReader* r = (CellPamfReader*)(uintptr_t)rd;
++        CHECK(cellPamfReaderInitialize(r, (void*)(uintptr_t)HDR, (u32)file, 0) == CELL_OK, "0071 reader: initialize");
++        CHECK(cellPamfReaderGetNumberOfStreams(r) == 3, "0071 reader: three streams (was 0 on the invented layout)");
++        CHECK(cellPamfReaderGetNumberOfSpecificStreams(r, CELL_PAMF_STREAM_TYPE_AVC) == 1, "0071 reader: one AVC stream");
++        CHECK(cellPamfReaderGetNumberOfSpecificStreams(r, CELL_PAMF_STREAM_TYPE_ATRAC3PLUS) == 2, "0071 reader: two ATRAC3plus streams");
++        CHECK(cellPamfReaderGetNumberOfSpecificStreams(r, 20) == 1 && cellPamfReaderGetNumberOfSpecificStreams(r, 21) == 2,
++              "0071 reader: VIDEO counts the video streams, AUDIO the audio ones");
++        CHECK(cellPamfReaderGetNumberOfSpecificStreams(r, CELL_PAMF_STREAM_TYPE_AC3) == 0, "0071 reader: no AC3 stream");
++        memset(vm_base + OUT, 0xAA, 16);
++        CHECK(cellPamfReaderGetPresentationStartTime(r, (u64*)(uintptr_t)OUT) == CELL_OK && be64r(OUT) == 89310,
++              "0071 reader: start PTS from the sequence info");
++        CHECK(cellPamfReaderGetPresentationEndTime(r, (u64*)(uintptr_t)OUT) == CELL_OK && be64r(OUT) == 24888030,
++              "0071 reader: end PTS from the sequence info");
++        CHECK(cellPamfReaderGetMuxRateBound(r) == 120000, "0071 reader: mux rate bound from the sequence info");
++        CHECK(cellPamfReaderSetStreamWithIndex(r, 2) == CELL_OK && cellPamfReaderGetStreamIndex(r) == 2, "0071 reader: select stream 2");
++        CHECK((uint32_t)cellPamfReaderSetStreamWithIndex(r, 3) != CELL_OK, "0071 reader: there is no stream 3");
++        /* Stream headers: AVC on stream_id 0xE0, ATRAC3plus on private stream 1 sub-ids 0x00/0x01. */
++        uint8_t* s0 = vm_base + HDR + 0x88;
++        s0[4] = 0xE0; s0[16] = 0x64; s0[17] = 0x2A; s0[18] = 0xC7; s0[19] = 0x01; s0[25] = 0x78; s0[27] = 0x44;
++        s0[34] = 0x00; s0[35] = 0x08;                 /* crop bottom 8 */
++        s0[40] = 0xC0; s0[41] = 0x05;
++        uint8_t* s1 = s0 + 48; s1[4] = 0xBD; s1[5] = 0x00; s1[18] = 2; s1[19] = 1;
++        uint8_t* s2 = s0 + 96; s2[4] = 0xBD; s2[5] = 0x01; s2[18] = 6; s2[19] = 1;
++        const uint32_t inf = 0x61000;
++        memset(vm_base + inf, 0xAA, 0x40);
++        CHECK(cellPamfReaderSetStreamWithIndex(r, 0) == CELL_OK && cellPamfReaderGetStreamInfo(r, (void*)(uintptr_t)inf, 0x20) == CELL_OK,
++              "0071 reader: AVC stream info");
++        CHECK(vm_base[inf] == 0x64 && vm_base[inf + 1] == 0x2A && vm_base[inf + 2] == 1 && vm_base[inf + 3] == 1 &&
++              vm_base[inf + 4] == 6 && vm_base[inf + 5] == 1, "0071 reader: profile 100, level 4.2, frame-MBs-only, signal info, frame rate info 6, aspect 1");
++        CHECK(vm_base[inf + 0x0A] == 0x07 && vm_base[inf + 0x0B] == 0x80 && vm_base[inf + 0x0C] == 0x04 && vm_base[inf + 0x0D] == 0x40,
++              "0071 reader: 1920 x 1088 (big-endian halfwords)");
++        CHECK(vm_base[inf + 0x15] == 8 && vm_base[inf + 0x1B] == 1 && vm_base[inf + 0x1C] == 1 && vm_base[inf + 0x1F] == 5,
++              "0071 reader: crop bottom 8, CABAC, deblocking, max mean bitrate");
++        CHECK(vm_base[inf + 0x20] == 0xAA, "0071 reader: nothing written past the 0x20-byte AVC info");
++        CHECK((uint32_t)cellPamfReaderGetStreamInfo(r, (void*)(uintptr_t)inf, 0x1F) == CELL_PAMF_ERROR_INVALID_ARG, "0071 reader: AVC info too small: INVALID_ARG");
++        const uint32_t tc = 0x62000, fid = 0x62100;
++        memset(vm_base + tc, 0xAA, 2); memset(vm_base + fid, 0xAA, 16);
++        CHECK(cellPamfReaderGetStreamTypeAndChannel(r, (u8*)(uintptr_t)tc, (u8*)(uintptr_t)(tc + 1)) == CELL_OK &&
++              vm_base[tc] == CELL_PAMF_STREAM_TYPE_AVC && vm_base[tc + 1] == 0, "0071 reader: stream 0 is AVC channel 0");
++        CHECK(cellPamfReaderGetEsFilterId(r, (void*)(uintptr_t)fid) == CELL_OK && vm_base[fid + 3] == 0xE0 && vm_base[fid + 7] == 0 &&
++              vm_base[fid + 11] == 1 && vm_base[fid + 15] == 0, "0071 reader: AVC ES filter id {0xE0, 0, 1, 0}");
++        memset(vm_base + inf, 0xAA, 0x40);
++        CHECK(cellPamfReaderSetStreamWithIndex(r, 2) == CELL_OK && cellPamfReaderGetStreamInfo(r, (void*)(uintptr_t)inf, 8) == CELL_OK &&
++              vm_base[inf + 3] == 1 && vm_base[inf] == 0 && vm_base[inf + 4] == 6, "0071 reader: ATRAC3plus info {frequency code 1, 6 channels}");
++        CHECK(cellPamfReaderGetStreamTypeAndChannel(r, (u8*)(uintptr_t)tc, (u8*)(uintptr_t)(tc + 1)) == CELL_OK &&
++              vm_base[tc] == CELL_PAMF_STREAM_TYPE_ATRAC3PLUS && vm_base[tc + 1] == 1, "0071 reader: stream 2 is ATRAC3plus channel 1");
++        CHECK(cellPamfReaderGetEsFilterId(r, (void*)(uintptr_t)fid) == CELL_OK && vm_base[fid + 3] == 0xBD && vm_base[fid + 7] == 1 &&
++              vm_base[fid + 11] == 0, "0071 reader: ATRAC3plus ES filter id {0xBD, 1, 0, 0}");
++    }
+     if (fails) { printf("%d check(s) failed\n", fails); return 1; }
+     puts("test_pamf_header_dmux: OK");
+     return 0;
+diff --git a/tests/test_spu_lockline_page_fault.c b/tests/test_spu_lockline_page_fault.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_spu_lockline_page_fault.c
+@@ -0,0 +1,163 @@
++/* Patch 0071 (GT6 port batch 12 review I-2): an SPU section that holds the
++ * lock-line lock never waits on a title's pager. Since patch 0070 an SPU access
++ * to an unmapped page of a page-fault area (lv2 327) faults to the pager and
++ * waits for its map; taken under the lock, a pager that needs the lock before it
++ * maps (any reservation or coherent store on its way) waited for ever.
++ * spu_lockline_lock_resident touches the range first, outside the lock.
++ * Built by tools/test_spu_lockline_page_fault.py with sys_event.c,
++ * sys_memory.c, sys_mmapper_pf.c and spu_coherency.c. */
++#include "../runtime/syscalls/sys_event.h"
++#include "../runtime/syscalls/sys_memory.h"
++#include "../runtime/syscalls/sys_mmapper_pf.h"
++#include "../runtime/spu/spu_coherency.h"
++#include "../runtime/platform/win32_compat.h"
++#include <assert.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <string.h>
++#include <signal.h>
++#include <unistd.h>
++#include <sys/wait.h>
++
++/* Runtime data and hooks the files refer to; inert here. */
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++uint32_t ppu_hle_inject_base = 0x20000000u;
++uint32_t g_spu_pending_evt[3];
++int      g_spu_pending_evt_valid;
++PPU_THREAD_LOCAL ppu_context* g_active_ctx;
++size_t spu_elf_image_size(const uint8_t* e, size_t m) { (void)e; (void)m; return 0; }
++int spu_workload_dispatch_async(const uint8_t* a, uint32_t b, uint32_t c) { (void)a; (void)b; (void)c; return 0; }
++void ydkj_release_pending_threads(void) {}
++void ppu_thread_note_block(uint64_t tid) { (void)tid; }
++int spu_dispatch_frame_by_queue(uint32_t q, uint32_t f) { (void)q; (void)f; return 0; }
++void ppu_dump_guest_stack(ppu_context* c, const char* t) { (void)c; (void)t; }
++void ppu_resv_break_line(uint32_t ea) { (void)ea; }
++unsigned char g_vm_page_bitmap[65536 / 8];
++
++static PVECTORED_EXCEPTION_HANDLER s_handler;
++static void on_fault(int sig, siginfo_t* si, void* uc)
++{
++    (void)uc;
++    EXCEPTION_RECORD er; memset(&er, 0, sizeof er);
++    er.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
++    er.NumberParameters = 2;
++    er.ExceptionInformation[1] = (ULONG_PTR)(uintptr_t)si->si_addr;
++    EXCEPTION_POINTERS ep; memset(&ep, 0, sizeof ep); ep.ExceptionRecord = &er;
++    if (s_handler && s_handler(&ep) == EXCEPTION_CONTINUE_EXECUTION) return;
++    signal(sig, SIG_DFL);
++}
++PVOID AddVectoredExceptionHandler(ULONG first, PVECTORED_EXCEPTION_HANDLER h)
++{
++    (void)first; s_handler = h;
++    struct sigaction sa; memset(&sa, 0, sizeof sa);
++    sa.sa_sigaction = on_fault; sa.sa_flags = SA_SIGINFO;
++    sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
++    return (PVOID)h;
++}
++
++static int fails;
++#define CHECK(c, ...) do { const int ok_ = (c); printf(ok_ ? "[PASS] " : "[FAIL] "); printf(__VA_ARGS__); \
++                           printf("\n"); if (!ok_) fails++; } while (0)
++
++#define SCRATCH 0x10000000u
++static uint32_t g_area, g_q, g_page;
++static uint32_t rd32(uint32_t a)
++{
++    const uint8_t* p = (const uint8_t*)vm_to_host(a);
++    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
++}
++static uint64_t rd64(uint32_t a) { return ((uint64_t)rd32(a) << 32) | rd32(a + 4); }
++
++/* The "SPU": a host thread (no PPU identity) reading one line under the lock. */
++static int g_resident;
++static volatile uint32_t g_seen = 0xFFFFFFFFu;
++static void* spu_side(void* arg)
++{
++    (void)arg;
++    g_active_ctx = NULL;
++    if (g_resident) spu_lockline_lock_resident(g_page + 0x80, 128);
++    else            spu_lockline_lock();
++    g_seen = *(volatile uint32_t*)vm_to_host(g_page + 0x80);
++    spu_lockline_unlock();
++    return NULL;
++}
++
++/* The pager takes the lock-line lock before it maps (as a reservation or a
++ * coherent store on its way would), then maps a patterned object and recovers. */
++static int pager_once(void)
++{
++    ppu_context c; memset(&c, 0, sizeof c);
++    c.gpr[3] = g_q; c.gpr[4] = SCRATCH + 0x100; c.gpr[5] = 0;
++    if (sys_event_queue_receive(&c) != CELL_OK) return 1;
++    uint64_t addr = rd64(SCRATCH + 0x108), src = rd64(SCRATCH + 0x110);
++    if ((uint32_t)addr != g_page + 0x80) return 2;
++    spu_lockline_lock();
++    uint32_t obj = ps3_mm_object_create(0x10000);
++    int rc = ps3_mm_map(g_page, obj);
++    *(volatile uint32_t*)vm_to_host(g_page + 0x80) = 0x5EED0071u;
++    spu_lockline_unlock();
++    if (rc != CELL_OK) return 3;
++    memset(&c, 0, sizeof c);
++    c.gpr[3] = src & 0xFFFFFFFFu;
++    sys_ppu_thread_recover_page_fault(&c);
++    return 0;
++}
++
++/* One round in a child process (the old lock deadlocks, so it must be killable). */
++static int round_in_child(int resident)
++{
++    fflush(stdout); fflush(stderr);
++    pid_t pid = fork();
++    if (pid == 0) {
++        alarm(5);
++        g_resident = resident;
++        pthread_t t;
++        pthread_create(&t, NULL, spu_side, NULL);
++        int prc = pager_once();
++        pthread_join(t, NULL);
++        _exit(prc ? 10 + prc : (g_seen == 0x5EED0071u ? 0 : 20));
++    }
++    int st = 0;
++    waitpid(pid, &st, 0);
++    return st;
++}
++
++int main(void)
++{
++    setvbuf(stdout, NULL, _IONBF, 0);
++    assert(vm_init() == CELL_OK);
++    assert(vm_commit(SCRATCH, 0x10000) == CELL_OK);
++    {   ppu_context c; memset(&c, 0, sizeof c);
++        c.gpr[3] = 0x1000000; c.gpr[4] = 0; c.gpr[5] = 0x10000000; c.gpr[6] = SCRATCH;
++        assert(sys_mmapper_allocate_address(&c) == CELL_OK);
++        g_area = rd32(SCRATCH);
++    }
++    {   ppu_context c; memset(&c, 0, sizeof c);
++        c.gpr[3] = SCRATCH + 8; c.gpr[4] = 0; c.gpr[5] = 0x7171; c.gpr[6] = 16;
++        assert(sys_event_queue_create(&c) == CELL_OK);
++        g_q = rd32(SCRATCH + 8);
++    }
++    {   ppu_context c; memset(&c, 0, sizeof c);
++        c.gpr[3] = g_area; c.gpr[4] = g_q;
++        CHECK(sys_mmapper_enable_page_fault_notification(&c) == CELL_OK, "327 arms the area");
++    }
++    g_page = g_area + 0x30000;
++    CHECK(spu_pf_unmapped_hook != NULL, "327 installs the lock-line page hook");
++    CHECK(ps3_pf_page_unmapped(g_page), "the page is unmapped");
++
++    int st = round_in_child(0);
++    CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM,
++          "the hazard: a section that faults under the plain lock-line lock never finishes when the pager needs the lock (status 0x%X)", st);
++    st = round_in_child(1);
++    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0,
++          "spu_lockline_lock_resident: the fault resolves before the lock, the pager maps, the section reads its data (status 0x%X)", st);
++    {   /* No area armed for the range: plain lock, no touch. */
++        spu_lockline_lock_resident(SCRATCH, 128);
++        spu_lockline_unlock();
++        CHECK(1, "a range outside any page-fault area takes the lock directly");
++    }
++    if (fails) { printf("%d check(s) failed\n", fails); return 1; }
++    puts("test_spu_lockline_page_fault: OK");
++    return 0;
++}
+diff --git a/tools/test_spu_lockline_page_fault.py b/tools/test_spu_lockline_page_fault.py
+new file mode 100644
+--- /dev/null
++++ b/tools/test_spu_lockline_page_fault.py
+@@ -0,0 +1,41 @@
++#!/usr/bin/env python3
++"""Patch 0071: an SPU section under the lock-line lock never waits on a title's
++pager (spu_lockline_lock_resident). Builds tests/test_spu_lockline_page_fault.c
++with sys_event.c, sys_memory.c, sys_mmapper_pf.c and spu/spu_coherency.c and
++runs it.
++"""
++import os
++import platform
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def main():
++    if os.name == 'nt':
++        print('SKIP: the fixture is POSIX; run on macOS/Linux')
++        return 0
++    with tempfile.TemporaryDirectory(prefix='mmapper-page-fault-') as tmp:
++        exe = Path(tmp) / 'test_spu_lockline_page_fault'
++        link = ['-Wl,-undefined,dynamic_lookup'] if platform.system() == 'Darwin' else ['-Wl,--unresolved-symbols=ignore-all']
++        r = subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-w', '-pthread', '-DPS3_PF_TEST',
++                            '-I' + str(ROOT / 'include'), '-I' + str(ROOT / 'runtime'),
++                            str(ROOT / 'tests/test_spu_lockline_page_fault.c'),
++                            *(str(ROOT / 'runtime/syscalls' / f) for f in ('sys_event.c', 'sys_memory.c', 'sys_mmapper_pf.c')),
++                            str(ROOT / 'runtime/spu/spu_coherency.c'),
++                            *link, '-o', str(exe)],
++                           capture_output=True, text=True)
++        if r.returncode:
++            print(r.stdout + r.stderr)
++            print('FAIL: fixture did not build')
++            return 1
++        r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
++        sys.stdout.write(r.stdout + r.stderr)
++        return r.returncode
++
++
++if __name__ == '__main__':
++    sys.exit(main())

@@ -1,0 +1,233 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] sceNpTrophy: sceNpTrophySetSoundLevel
+
+Upstream: not yet submitted; written to be upstreamed (generic, no title names)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0016)
+
+What: sceNpTrophySetSoundLevel (0x27DEDA93) had no handler, so it took the
+unresolved path and faked CELL_OK whatever its arguments. It sets the volume
+of the trophy-unlock sound for a context, 20 to 100. There is no unlock sound
+to play, so a valid call only succeeds. The checks follow RPCS3's order: a
+level outside 20-100 is INVALID_ARGUMENT, any option NOT_SUPPORTED (none is
+defined), then the library must be initialised (NOT_INITIALIZED), and the
+context and handle are looked up as RPCS3 does: an id out of range is
+INVALID_ARGUMENT, a context or handle not open UNKNOWN_CONTEXT or
+UNKNOWN_HANDLE.
+
+The module's error values were not the PS3 SDK's (0x805516xx where the SDK
+and RPCS3 have 0x800229xx). Every name with an SDK code now has the SDK's
+value, and UNKNOWN_CONTEXT and UNKNOWN_HANDLE are added; only the numbers
+change, not which error any call returns. ALREADY_EXISTS, NOT_FOUND,
+CONTEXT_ALREADY_REG, PROCESSING and UNKNOWN have no SDK code and keep theirs.
+
+Why: a faked success hid a level out of range from the caller.
+
+Test: tools/test_trophy_sound_level.py (new) checks the name hashes to the
+imported NID, then builds libs/network/tests/test_trophy_sound_level.c with
+sceNpTrophy.c: each refusal above, the two ends of the range, and the SDK
+values of the codes it returns.
+
+diff --git a/libs/network/sceNpTrophy.c b/libs/network/sceNpTrophy.c
+index d956e6d..0825dcf 100644
+--- a/libs/network/sceNpTrophy.c
++++ b/libs/network/sceNpTrophy.c
+@@ -388,6 +388,29 @@ s32 sceNpTrophyGetRequiredDiskSpace(SceNpTrophyContext context,
+     return CELL_OK;
+ }
+ 
++/* sceNpTrophySetSoundLevel(context, handle, level, options): the volume of the
++ * unlock sound, 20 to 100. There is no unlock sound to play, so a valid call
++ * only succeeds. Checks in RPCS3's order: the level (INVALID_ARGUMENT), the
++ * options, of which none are defined (NOT_SUPPORTED), then initialisation,
++ * the context and the handle (out of range INVALID_ARGUMENT, not open
++ * UNKNOWN_CONTEXT / UNKNOWN_HANDLE). NID 0x27DEDA93. */
++s32 sceNpTrophySetSoundLevel(SceNpTrophyContext context, SceNpTrophyHandle handle, u32 level, u64 options)
++{
++    if (level < 20 || level > 100)
++        return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT;
++    if (options)
++        return SCE_NP_TROPHY_ERROR_NOT_SUPPORTED;
++    if (!s_trophy_initialized)
++        return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED;
++    /* RPCS3's context lookup: an id out of range is INVALID_ARGUMENT, one not open UNKNOWN_*. */
++    if (context <= 0 || context > SCE_NP_TROPHY_MAX_CONTEXTS) return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT;
++    if (!s_contexts[context].in_use) return SCE_NP_TROPHY_ERROR_UNKNOWN_CONTEXT;
++    if (handle <= 0 || handle > SCE_NP_TROPHY_MAX_HANDLES) return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT;
++    if (!s_handles[handle].in_use) return SCE_NP_TROPHY_ERROR_UNKNOWN_HANDLE;
++    printf("[sceNpTrophy] SetSoundLevel(ctx=%d, level=%u)\n", context, level);
++    return CELL_OK;
++}
++
+ s32 sceNpTrophyGetGameInfo(SceNpTrophyContext context,
+                            SceNpTrophyHandle handle,
+                            SceNpTrophyGameDetails* details,
+diff --git a/libs/network/sceNpTrophy.h b/libs/network/sceNpTrophy.h
+index 48faefd..44c4932 100644
+--- a/libs/network/sceNpTrophy.h
++++ b/libs/network/sceNpTrophy.h
+@@ -18,21 +18,27 @@ extern "C" {
+ /* ---------------------------------------------------------------------------
+  * Error codes
+  * -----------------------------------------------------------------------*/
+-#define SCE_NP_TROPHY_ERROR_NOT_INITIALIZED         0x80551601
+-#define SCE_NP_TROPHY_ERROR_ALREADY_INITIALIZED     0x80551602
+-#define SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT        0x80551603
+-#define SCE_NP_TROPHY_ERROR_OUT_OF_MEMORY           0x80551604
+-#define SCE_NP_TROPHY_ERROR_INVALID_CONTEXT         0x80551605
+-#define SCE_NP_TROPHY_ERROR_INVALID_HANDLE          0x80551606
+-#define SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED  0x80551607
++/* The PS3 SDK's values (0x800229xx), which RPCS3 uses too. The names after the
++ * blank line have no SDK code of their own and keep this library's values. */
++#define SCE_NP_TROPHY_ERROR_ALREADY_INITIALIZED     0x80022901
++#define SCE_NP_TROPHY_ERROR_NOT_INITIALIZED         0x80022902
++#define SCE_NP_TROPHY_ERROR_NOT_SUPPORTED           0x80022903
++#define SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED  0x80022904
++#define SCE_NP_TROPHY_ERROR_OUT_OF_MEMORY           0x80022905
++#define SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT        0x80022906
++#define SCE_NP_TROPHY_ERROR_UNKNOWN_CONTEXT         0x8002290a
++#define SCE_NP_TROPHY_ERROR_INVALID_CONTEXT         0x8002290e
++#define SCE_NP_TROPHY_ERROR_ABORT                   0x80022910
++#define SCE_NP_TROPHY_ERROR_UNKNOWN_HANDLE          0x80022911
++#define SCE_NP_TROPHY_ERROR_PLATINUM_CANNOT_UNLOCK  0x80022914
++#define SCE_NP_TROPHY_ERROR_ALREADY_UNLOCKED        0x80022915
++#define SCE_NP_TROPHY_ERROR_INVALID_HANDLE          0x80022917
++#define SCE_NP_TROPHY_ERROR_INSUFFICIENT_SPACE      0x80022928
++
+ #define SCE_NP_TROPHY_ERROR_ALREADY_EXISTS          0x80551608
+ #define SCE_NP_TROPHY_ERROR_NOT_FOUND               0x80551609
+-#define SCE_NP_TROPHY_ERROR_ALREADY_UNLOCKED        0x8055160A
+-#define SCE_NP_TROPHY_ERROR_PLATINUM_CANNOT_UNLOCK  0x8055160B
+ #define SCE_NP_TROPHY_ERROR_CONTEXT_ALREADY_REG     0x8055160C
+-#define SCE_NP_TROPHY_ERROR_INSUFFICIENT_SPACE      0x8055160D
+ #define SCE_NP_TROPHY_ERROR_PROCESSING              0x8055160E
+-#define SCE_NP_TROPHY_ERROR_ABORT                   0x8055160F
+ #define SCE_NP_TROPHY_ERROR_UNKNOWN                 0x805516FF
+ 
+ /* ---------------------------------------------------------------------------
+@@ -110,6 +116,7 @@ typedef struct SceNpTrophyFlagArray {
+ 
+ s32 sceNpTrophyInit(void* poolPtr, u32 poolSize, u32 containerId, u64 options);
+ s32 sceNpTrophyTerm(void);
++s32 sceNpTrophySetSoundLevel(SceNpTrophyContext context, SceNpTrophyHandle handle, u32 level, u64 options);
+ 
+ s32 sceNpTrophyCreateContext(SceNpTrophyContext* context,
+                              const SceNpCommunicationId* commId,
+diff --git a/libs/network/tests/test_trophy_sound_level.c b/libs/network/tests/test_trophy_sound_level.c
+new file mode 100644
+index 0000000..4224943
+--- /dev/null
++++ b/libs/network/tests/test_trophy_sound_level.c
+@@ -0,0 +1,54 @@
++/*
++ * test_trophy_sound_level - sceNpTrophySetSoundLevel (libs/network/sceNpTrophy.c).
++ *
++ * Sets the volume of the trophy-unlock sound for a context, 20 to 100. The
++ * checks follow RPCS3's order: the level, then the options (none are
++ * defined), then initialisation, the context and the handle, each with the
++ * SDK's 0x800229xx code (D37). Run by tools/test_trophy_sound_level.py.
++ */
++#include "../sceNpTrophy.c"
++#include <assert.h>
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++
++static int fails = 0;
++#define CHECK(c, ...) do { const int ok_ = (c); printf(ok_ ? "[PASS] " : "[FAIL] "); printf(__VA_ARGS__); \
++                           printf("\n"); if (!ok_) fails++; } while (0)
++
++int main(void)
++{
++    vm_base = calloc(1, 65536);
++    memcpy(vm_base + 0x100, "NPWR00000", 9);
++    CHECK(sceNpTrophySetSoundLevel(1, 1, 50, 0) == (s32)SCE_NP_TROPHY_ERROR_NOT_INITIALIZED,
++          "before sceNpTrophyInit: NOT_INITIALIZED");
++    assert(sceNpTrophyInit(NULL, 0, 0, 0) == CELL_OK);
++    assert(sceNpTrophyCreateContext((void*)0x200, (void*)0x100, NULL, 0) == CELL_OK);
++    assert(sceNpTrophyCreateHandle((void*)0x204) == CELL_OK);
++    const u32 ctx = vm_read32(0x200), h = vm_read32(0x204);
++    CHECK(sceNpTrophySetSoundLevel(ctx, h, 19, 0) == (s32)SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT, "level 19: INVALID_ARGUMENT");
++    CHECK(sceNpTrophySetSoundLevel(ctx, h, 101, 0) == (s32)SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT, "level 101: INVALID_ARGUMENT");
++    CHECK(sceNpTrophySetSoundLevel(ctx, h, 50, 1) == (s32)SCE_NP_TROPHY_ERROR_NOT_SUPPORTED, "options: NOT_SUPPORTED");
++    CHECK(sceNpTrophySetSoundLevel(ctx + 1, h, 50, 0) == (s32)SCE_NP_TROPHY_ERROR_UNKNOWN_CONTEXT,
++          "a context not open: UNKNOWN_CONTEXT");
++    CHECK(sceNpTrophySetSoundLevel(ctx, h + 1, 50, 0) == (s32)SCE_NP_TROPHY_ERROR_UNKNOWN_HANDLE,
++          "a handle not open: UNKNOWN_HANDLE");
++    CHECK(sceNpTrophySetSoundLevel(0, h, 50, 0) == (s32)SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT &&
++          sceNpTrophySetSoundLevel(ctx, 0x7FFFFFFF, 50, 0) == (s32)SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT,
++          "an id out of range: INVALID_ARGUMENT");
++    CHECK(SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT == 0x80022906u && SCE_NP_TROPHY_ERROR_NOT_INITIALIZED == 0x80022902u &&
++          SCE_NP_TROPHY_ERROR_UNKNOWN_CONTEXT == 0x8002290au && SCE_NP_TROPHY_ERROR_UNKNOWN_HANDLE == 0x80022911u,
++          "the codes are the SDK's");
++    CHECK(sceNpTrophySetSoundLevel(ctx, h, 20, 0) == CELL_OK && sceNpTrophySetSoundLevel(ctx, h, 100, 0) == CELL_OK,
++          "levels 20 and 100 are CELL_OK");
++    if (fails) { printf("%d check(s) failed\n", fails); return 1; }
++    puts("test_trophy_sound_level: OK");
++    return 0;
++}
+diff --git a/tools/test_trophy_sound_level.py b/tools/test_trophy_sound_level.py
+new file mode 100644
+index 0000000..64167e7
+--- /dev/null
++++ b/tools/test_trophy_sound_level.py
+@@ -0,0 +1,52 @@
++#!/usr/bin/env python3
++"""sceNpTrophySetSoundLevel (libs/network/sceNpTrophy.c).
++
++Titles import it as 0x27DEDA93. It had no handler, so it took the unresolved
++path and faked CELL_OK whatever its arguments. Checks that the name hashes to
++that NID, then builds libs/network/tests/test_trophy_sound_level.c, which
++includes sceNpTrophy.c, and runs it.
++"""
++import hashlib
++import os
++import shutil
++import struct
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++SUFFIX = b"\x67\x59\x65\x99\x04\x25\x04\x90\x56\x64\x27\x49\x94\x89\x74\x1A"
++NIDS = (('sceNpTrophySetSoundLevel', 0x27DEDA93),)
++
++
++def nid(name):
++    return struct.unpack('<I', hashlib.sha1(name.encode() + SUFFIX).digest()[:4])[0]
++
++
++def main():
++    fails = 0
++    for name, want in NIDS:
++        got = nid(name)
++        fails += got != want
++        print(f"[{'PASS' if got == want else 'FAIL'}] {name} hashes to 0x{got:08X} (imported as 0x{want:08X})")
++    cc = os.environ.get('CC') or shutil.which('cc') or shutil.which('gcc') or shutil.which('clang')
++    if not cc:
++        print('SKIP: no C compiler')
++        return 1 if fails else 0
++    with tempfile.TemporaryDirectory() as tmp:
++        exe = Path(tmp) / 'test_trophy_sound_level'
++        r = subprocess.run([cc, '-std=gnu17', '-O1', '-w', '-Wl,-dead_strip' if sys.platform == 'darwin' else '-Wl,--gc-sections', '-ffunction-sections', '-fdata-sections', '-I' + str(ROOT / 'include'),
++                            str(ROOT / 'libs/network/tests/test_trophy_sound_level.c'), '-o', str(exe)],
++                           capture_output=True, text=True)
++        if r.returncode:
++            print(r.stdout + r.stderr)
++            print('FAIL: fixture did not build')
++            return 1
++        r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
++        sys.stdout.write(r.stdout + r.stderr)
++        return 1 if (fails or r.returncode) else 0
++
++
++if __name__ == '__main__':
++    sys.exit(main())

@@ -1,0 +1,3340 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] cellDmux PAMF demuxer core (opt-in); PAMF reader EPs and
+ stream selection on the real layout; adec/vdec output queues; SPURS taskset2;
+ who a NON-PPU page fault is
+
+Upstream: not yet submitted; written to be upstreamed (generic, no title names)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0071)
+
+What (1): cellDmux gets a PAMF demuxer core, in the SDK's guest ABI (every
+pointer a guest EA, handles inside the memory the title gives, callbacks
+guest OPDs through g_ps3_guest_caller). A host thread per demuxer splits the
+buffer SetStream hands it into 2048-byte packs (pack header, optional system
+header and private stream 2 = next video AU is a random access point, one PES)
+and, for each enabled ES, cuts AVC AUs at access unit delimiters and
+ATRAC3plus AUs at their 0x0FD0 frame headers; each AU is copied into the ES's
+memory, its CellDmuxAuInfo queued (0x40 + the flush slot) and AU_FOUND sent;
+the thread waits for ReleaseAu when the queue or memory is full; DEMUX_DONE
+when the buffer is used up (SetStream is BUSY until then), PROG_END_CODE at a
+program end code; an AU takes the PTS/DTS of the latest PES header before it
+began. QueryAttr/QueryEsAttr answer libdmux's memory sizes; GetAu/PeekAu(Ex),
+ReleaseAu, FlushEs (the AU in progress, then FLUSH_DONE), ResetEs,
+ResetStream(AndWaitDone), DisableEs, Close. LPCM, AC3, M2V and user data ES
+answer FATAL at EnableEs (not split yet). The old host-pointer entry points
+(they wrote host pointers into guest memory and called guest callbacks as host
+functions) are replaced. The core is off unless PS3_DMUX_PAMF=1: without it
+QueryAttr and the open calls answer CELL_DMUX_ERROR_FATAL as before, because
+the decoders behind it do not decode AVC or ATRAC3plus yet.
+What (2): the PAMF reader's EP calls read each stream's EP table (offset and
+count in its stream header, 12-byte entries) and are the SDK's:
+GetNumberOfEp returns the count; GetEpIteratorWithIndex/WithTimeStamp,
+EpIteratorGetEp and EpIteratorMove are new (unresolved imports before).
+SetStreamWithTypeAndIndex is new; SetStreamWithTypeAndChannel matches the
+channel instead of using it as an index; StreamTypeToEsFilterId writes the
+four big-endian words instead of two bytes through a guest EA used as a host
+pointer; the AVC width and height read both bytes; the initialise log prints
+the real channel; the header comment describes the real layout.
+What (3): cellAdecOpenEx (an unresolved import before) opens like Open;
+adec handles are the slot plus one, never 0, as cellVdec's. Without a real
+decoder, cellAdec and cellVdec kept one output: a title that decoded several
+AUs before taking their PCM or pictures lost all but the last; both now queue
+their outputs (16 PCM items; the vdec's queue size) in order, and answer BUSY
+when full, as libadec/libvdec do. Their AUDONE/PICOUT/PCMOUT/SEQDONE messages now go
+out in order from a decoder thread of their own, as libvdec/libadec send them,
+not on the DecodeAu caller's thread: a title that calls DecodeAu from its
+demuxer callback with a lock held that its decoder callback takes deadlocked.
+The guest callbacks a host thread runs now carry an id of their own
+(0x7FFF0000 + n, as on Windows), not 0x7FFF0000 for every host thread, so two
+callback threads are two lwmutex owners.
+What (4): _cellSpursTasksetAttribute2Initialize, _cellSpursTaskAttribute2Initialize
+and cellSpursCreateTaskset2 (unresolved imports before, faking CELL_OK with
+nothing written) initialise their attributes and create a 0x2900-byte taskset
+(registered for its task exit codes); cellSpursCreateTask2 creates the task
+through cellSpursCreateTask with the attribute's context and LS pattern, and
+cellSpursJoinTask2 waits for the task's exit entry and hands back its code
+(both unresolved before; SDK argument order assumed, no RPCS3 reference: it
+leaves both unimplemented; a non-ELF image is refused loudly).
+The cellAdec placeholder's ATRAC3plus outputs are 2048-sample frames of the
+codec type's channel count (it gave 1024 stereo samples for every codec), in
+a 64 KB buffer per handle at +0x100000 of the HLE window; AUs without a PTS
+get the previous output's plus one frame, and the cellVdec placeholder's
+pictures the previous plus one picture time, read from the AVC stream's SPS
+(VUI timing; 3003 ticks when it has none), as a decoder stamps them, and
+its pictures take the SPS's displayed size (it gave 1280x720 for any
+stream); its black picture is now written byte for byte with memset/memcpy
+(the 32-bit host-order stores put ARGB's alpha in the wrong byte and were
+slow enough, one store a word, that a 59.94 Hz movie fell behind). The
+demuxer prints its first six PES time stamps of each kind.
+What (7): diagnostics. An lwmutex lock that waits with no timeout says every
+10 s who it waits for ([LWM-STUCK]: lwmutex, owner, recursion); a host thread
+that runs guest callbacks says which thread id it runs them as; the demuxer
+and decoder message threads are named; a demuxer waiting for queue room says every 10 s which queue is full, with each ES's AUs found, taken and released, its last PES time stamp and the stream position, and the placeholder decoders log their first BUSY answers; PS3_DMUX_DUMP=<file> appends each stream buffer to a file for offline study (dev only).
+What (5): a NON-PPU page fault names its host thread and the host code that
+touched the page and its caller (symbol+offset, image offset for atos).
+What (6): the lock-line comment says what 0071 covers: not a page the pager
+unmaps while the section runs (ps3_mm_unmap does not take the lock).
+Reference: libdmux/libpamf/libadec behaviour as RPCS3 models it
+(Emu/Cell/Modules/cellDmux.cpp, cellDmuxPamf.cpp/.h, cellPamf.cpp/.h,
+cellAdec.h; read as a reference; GPL code, nothing copied).
+Tests: tests/test_pamf_header_dmux.c (tools/test_pamf_header_dmux.py, now run
+with PS3_DMUX_PAMF=0 and =1): a synthetic program stream with AVC and
+ATRAC3plus PES packets (AU boundaries across PES packets, PTS, random access
+point, flush, program end, back-pressure of 0x45 AUs on a 0x40 queue, BUSY);
+EP iterators by time stamp and index, moves, type-and-index and
+type-and-channel selection, AVC size from both bytes, adec handle 1, three
+adec outputs in order, from the decoder's thread; the callback-only vdec's
+SPS picture size and time, PICOUT from its own thread, and a byte-exact
+RGBA32 black picture. tests/test_spu_lockline_page_fault.c: the retry branch
+(the pager unmaps the page between the touch and the lock; the section touches
+it again and the pager maps it twice).
+diff --git a/libs/codec/cellDmux.c b/libs/codec/cellDmux.c
+index 619aad7..3d95a96 100644
+--- a/libs/codec/cellDmux.c
++++ b/libs/codec/cellDmux.c
+@@ -1,78 +1,661 @@
+ /*
+- * ps3recomp - cellDmux HLE implementation
++ * ps3recomp - cellDmux HLE implementation: a PAMF demuxer core.
+  *
+- * Stub demuxer that accepts PAMF data and reports AU-found callbacks.
+- * Without real MPEG-TS parsing, this provides the API surface games
+- * expect while the video pipeline is built out.
++ * PAMF is an MPEG-2 program stream in 2048-byte packs: a pack header, an
++ * optional system header (with a private stream 2 that marks the next video
++ * AU as a random access point), then one PES packet. Video is AVC or MPEG-2
++ * on stream_id 0xE0-0xEF; audio and user data are private stream 1 (0xBD)
++ * whose first payload byte is the private_stream_id (0x00-0x0F ATRAC3plus,
++ * 0x30 AC3, 0x40 LPCM, 0x20 user data) followed by a 4-byte audio header.
++ *
++ * The libdmux contract (behaviour as RPCS3's cellDmux.cpp / cellDmuxPamf.cpp
++ * describe it, read as a reference only; no code taken):
++ *  - SetStream hands one buffer; a demux thread splits it and, for every
++ *    complete access unit of an enabled ES, copies the AU into that ES's
++ *    memory, queues its CellDmuxAuInfo and calls the ES callback with
++ *    AU_FOUND; when the buffer is used up the demuxer callback gets
++ *    DEMUX_DONE and the next SetStream is accepted (BUSY before that).
++ *  - AVC AUs run from one access unit delimiter (00 00 01 09) to the next;
++ *    ATRAC3plus AUs are the 0x0FD0-synced frames, ((hdr & 0x3FF) + 1) * 8 + 8
++ *    bytes. An AU takes the PTS/DTS of the latest PES header seen before it
++ *    began (once: later AUs get none, 0xFFFFFFFF/0xFFFFFFFF); a private
++ *    stream 2 makes the next video AU a random access point.
++ *  - The AU queue holds 0x40 AUs plus one kept for the AU a flush produces;
++ *    when it (or the ES memory) is full the demux thread waits for ReleaseAu.
++ *    GetAu/PeekAu hand out guest pointers to the AU info and its specific
++ *    info; ReleaseAu frees the oldest AU taken or not.
++ *  - FlushEs (only while stopped) emits the AU in progress and FLUSH_DONE.
++ *
++ * Callbacks run on a host thread through g_ps3_guest_caller, as the vdec idle
++ * drain does; lv2 runs them on libdmux's PPU thread.
++ *
++ * D104 step 2. Off by default: without PS3_DMUX_PAMF=1 QueryAttr and the
++ * open calls still check their arguments and answer CELL_DMUX_ERROR_FATAL
++ * (D57), because the decoders behind it (cellVdec AVC, cellAdec ATRAC3plus)
++ * do not decode yet. LPCM, AC3 and M2V are demuxed by stream id but not split
++ * into AUs (ponytail: not needed by any title seen; their ES answers FATAL at
++ * EnableEs instead of handing out wrong AUs).
+  */
+ 
+ #include "cellDmux.h"
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+-#include "../../runtime/ppu/ppu_memory.h"   /* vm_write*: guest EA -> host, byte-swapped */
+-#include "../guest_struct.h"   /* GUEST_EA, guest_struct_load/store */
++#include <pthread.h>
++#include <time.h>
++#include "../../runtime/ppu/ppu_memory.h"   /* vm_read*/vm_write*, vm_ptr8 */
++#include "../guest_struct.h"
++#include "ps3emu/guest_call.h"
++
++#define DMUX_STREAM_TYPE_PAMF 1u   /* CELL_DMUX_STREAM_TYPE_PAMF (0 is UNDEF) */
++
++static int dmux_core_enabled(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("PS3_DMUX_PAMF");
++        on = (e && *e && *e != '0') ? 1 : 0;
++    }
++    return on;
++}
+ 
+ /* ---------------------------------------------------------------------------
+- * Internal state
++ * Sizes. The memory sizes follow libdmux's formulas as RPCS3 reproduces them
++ * (DmuxContext 0xC0, DmuxEsContext 0x50, a queue element 0x38, the PAMF core's
++ * context 0x3D880 + 0x1C + 0xE7B), so a title allocates what it would on a
++ * console; this core uses less of it.
+  * -----------------------------------------------------------------------*/
++#define DMUX_MAX            4
++#define DMUX_ES_MAX         8
++#define DMUX_AUQ            0x41u          /* 0x40 + the flush slot */
++#define DMUX_ES_HDR         0x80u          /* the ES handle block; message at +0x40 */
++#define DMUX_SLOT           0x40u          /* AU info 0x28 at +0, specific info at +0x30 */
++#define DMUX_SPEC_OFF       0x30u
++
++static u32 align_up(u32 v, u32 a) { return (v + a - 1u) & ~(a - 1u); }
++
++static u32 dmux_attr_mem_size(void)
++{
++    return align_up(0xC0u + 0x40u * 4u + 0x50u, 0x10u) + (0x1Cu + 0x3D880u + 0xE7Bu) + 0xFu;
++}
++
++/* ES kinds this core splits into AUs. */
++enum { ES_INVALID = 0, ES_AVC, ES_M2V, ES_ATRACX, ES_AC3, ES_LPCM, ES_USER };
++
++static int es_kind(u32 sid, u32 psid, u32 is_avc)
++{
++    if ((sid & 0xF0u) == 0xE0u) return is_avc ? ES_AVC : ES_M2V;
++    if (sid != 0xBDu) return ES_INVALID;
++    switch (psid & 0xF0u) {
++    case 0x00: return ES_ATRACX;
++    case 0x30: return ES_AC3;
++    case 0x40: return ES_LPCM;
++    case 0x20: return ES_USER;
++    default:   return ES_INVALID;
++    }
++}
++
++/* The ES memory a title must give EnableEs, for the given ES specific info
++ * (AVC: { u32 level }, levels 21..42; none means 4.2). */
++static u32 dmux_es_mem_size(int kind, u32 spec_ea)
++{
++    u32 spec_size, queue_buf;
++    switch (kind) {
++    case ES_AVC: {
++        spec_size = 4;
++        u32 level = spec_ea ? vm_read32(spec_ea) : 42;
++        switch (level) {
++        case 21: queue_buf = 0xB00C0;  break;
++        case 30: queue_buf = 0x19F2E0; break;
++        case 31: queue_buf = 0x260120; break;
++        case 32: queue_buf = 0x35F6C0; break;
++        case 41: queue_buf = 0x45E870; break;
++        default: queue_buf = 0x46A870; break;
++        }
++        break; }
++    case ES_ATRACX: spec_size = 0; queue_buf = 0x6400; break;
++    default: return 0;
++    }
++    const u32 core = spec_size * 0x40u + queue_buf + 0x7Fu + 0x98u + 0xFu + 0x14u;
++    return align_up(0x50u + DMUX_AUQ * (spec_size + 0x38u), 0x10u) + core + 0xFu;
++}
++
++/* ---------------------------------------------------------------------------
++ * State. One mutex and condition for everything: the demux threads wait on
++ * it for queue room and new streams, the API calls signal it.
++ * -----------------------------------------------------------------------*/
++typedef struct { u32 addr, size; } AuRec;
+ 
+ typedef struct {
+-    int in_use;
+-    CellDmuxCbMsg cbFunc;
+-    void* cbArg;
+-    u32 streamType;
+-    /* Stream data tracking for demux processing */
+-    u32 streamAddr;
+-    u32 streamSize;
+-    u64 userData;
+-    u32 auSeqNo;        /* running AU sequence counter */
+-} DmuxSlot;
++    u8* p; size_t n, cap;
++} Buf;
++
++struct Dmux;
+ 
+ typedef struct {
+-    int in_use;
+-    u32 dmuxId;
+-    CellDmuxEsFilterId filterId;
+-    CellDmuxCbEsMsg esCbFunc;
+-    void* esCbArg;
+-    CellDmuxAuInfo currentAu;
+-    int hasAu;
+-} DmuxEsSlot;
+-
+-static DmuxSlot s_dmux[CELL_DMUX_MAX_HANDLES];
+-static DmuxEsSlot s_es[CELL_DMUX_MAX_ES];
++    int used;
++    struct Dmux* d;
++    u32 ea;                 /* handle: the ES block in the title's memory */
++    u32 sid, psid;
++    int kind;
++    u32 cbFunc, cbArg;
++    u32 slotsEa, ringLo, ringHi;
++    u32 wr, rd;             /* AU data ring */
++    u32 qback, qfront, qrel, qsize, qalloc;
++    AuRec rec[DMUX_AUQ];
++    /* parser */
++    Buf pend;
++    int started;            /* an AU is in progress in pend */
++    size_t scan;            /* AVC: where the delimiter search resumes */
++    u64 pts, dts; int rap;  /* from the PES headers, for the next AU to begin */
++    u64 apts, adts; int arap;
++    /* complete AUs not yet queued */
++    struct { u8* p; u32 n; u64 pts, dts; int rap; } ready[8];
++    int nready;
++    int flush_req;
++    u32 nFound, nGot, nReleased;   /* AUs queued, taken by GetAu, released (diagnostics) */
++    u64 lastPts;                   /* the last PES time stamp seen (diagnostics) */
++} DmuxEs;
++
++typedef struct Dmux {
++    int used;
++    u32 ea;                 /* handle */
++    u32 cbFunc, cbArg;
++    pthread_t th; int th_started; int quit;
++    int running;            /* a stream is set and DEMUX_DONE not yet sent */
++    u32 sAddr, sSize, sPos; u64 userData;
++    int reset_req;
++    u32 done_count;         /* DEMUX_DONEs sent (ResetStreamAndWaitDone) */
++    DmuxEs es[DMUX_ES_MAX];
++} Dmux;
++
++static Dmux s_dmux[DMUX_MAX];
++static pthread_mutex_t s_mx = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t s_cv = PTHREAD_COND_INITIALIZER;
++
++static Dmux* dmux_of(u32 ea)
++{
++    if (!ea) return NULL;
++    for (int i = 0; i < DMUX_MAX; i++)
++        if (s_dmux[i].used && s_dmux[i].ea == ea) return &s_dmux[i];
++    return NULL;
++}
++
++static DmuxEs* es_of(u32 ea)
++{
++    if (!ea) return NULL;
++    for (int i = 0; i < DMUX_MAX; i++)
++        if (s_dmux[i].used)
++            for (int j = 0; j < DMUX_ES_MAX; j++)
++                if (s_dmux[i].es[j].used && s_dmux[i].es[j].ea == ea) return &s_dmux[i].es[j];
++    return NULL;
++}
++
++static void buf_append(Buf* b, const u8* p, size_t n)
++{
++    if (b->n + n > b->cap) {
++        size_t c = b->cap ? b->cap : 0x10000;
++        while (c < b->n + n) c *= 2;
++        b->p = (u8*)realloc(b->p, c);
++        b->cap = c;
++    }
++    memcpy(b->p + b->n, p, n);
++    b->n += n;
++}
++
++static void buf_drop(Buf* b, size_t n)
++{
++    if (n >= b->n) { b->n = 0; return; }
++    memmove(b->p, b->p + n, b->n - n);
++    b->n -= n;
++}
++
++static void es_clear_parser(DmuxEs* e)
++{
++    e->pend.n = 0;
++    e->started = 0;
++    e->scan = 0;
++    for (int i = 0; i < e->nready; i++) free(e->ready[i].p);
++    e->nready = 0;
++}
++
++static void es_clear_queue(DmuxEs* e)
++{
++    e->qback = e->qfront = e->qrel = e->qsize = e->qalloc = 0;
++    e->wr = e->rd = e->ringLo;
++}
+ 
+ /* ---------------------------------------------------------------------------
+- * Demuxer lifecycle
++ * Callbacks (called with s_mx released)
+  * -----------------------------------------------------------------------*/
++static void write_msg(u32 ea, u32 type, u64 info)
++{
++    vm_write32(ea, type);
++    vm_write32(ea + 4, 0);
++    vm_write64(ea + 8, info);
++}
++
++static void dmux_cb(u32 dmux_ea, u32 cbFunc, u32 cbArg, u32 type, u64 info)
++{
++    const u32 msg = dmux_ea + 0x40u;
++    write_msg(msg, type, info);
++    if (cbFunc && g_ps3_guest_caller)
++        g_ps3_guest_caller(cbFunc, dmux_ea, msg, cbArg, 0, 0, 0, 0, 0);
++}
++
++static void es_cb(u32 dmux_ea, u32 es_ea, u32 cbFunc, u32 cbArg, u32 type, u64 info)
++{
++    const u32 msg = es_ea + 0x40u;
++    write_msg(msg, type, info);
++    if (cbFunc && g_ps3_guest_caller)
++        g_ps3_guest_caller(cbFunc, dmux_ea, es_ea, msg, cbArg, 0, 0, 0, 0);
++}
+ 
+ /* ---------------------------------------------------------------------------
+- * The guest-ABI attribute and open calls.
+- *
+- * There is no PAMF demuxer core here: the slots below hand host function
+- * pointers to the title and cannot deliver its callbacks. Answering CELL_OK
+- * with no handle written (what an unresolved import did) left the title
+- * feeding a demuxer that never reports, and waiting for ever. So these calls
+- * check their arguments as libdmux does (CELL_DMUX_ERROR_ARG; RPCS3's
+- * cellDmux.cpp is the behaviour reference, no code from it), then answer
+- * CELL_DMUX_ERROR_FATAL, libdmux's answer when its core cannot be opened, and
+- * write nothing. A title then takes its own "movie could not be played" path.
++ * AU parsing
+  * -----------------------------------------------------------------------*/
+-#define DMUX_STREAM_TYPE_PAMF 1u   /* CELL_DMUX_STREAM_TYPE_PAMF (0 is UNDEF) */
++#define TS_NONE (~0ull)
++
++static void au_begin(DmuxEs* e)
++{
++    e->apts = e->pts; e->adts = e->dts; e->arap = e->rap;
++    e->pts = e->dts = TS_NONE; e->rap = 0;
++    e->started = 1;
++}
++
++/* Move pend[0..n) to the ready list. Returns 0 when the list is full. */
++static int au_complete(DmuxEs* e, size_t n)
++{
++    if (e->nready == (int)(sizeof e->ready / sizeof e->ready[0])) return 0;
++    u8* p = (u8*)malloc(n ? n : 1);
++    memcpy(p, e->pend.p, n);
++    e->ready[e->nready].p = p;
++    e->ready[e->nready].n = (u32)n;
++    e->ready[e->nready].pts = e->apts;
++    e->ready[e->nready].dts = e->adts;
++    e->ready[e->nready].rap = e->arap;
++    e->nready++;
++    buf_drop(&e->pend, n);
++    e->started = 0;
++    return 1;
++}
++
++static void parse_avc(DmuxEs* e)
++{
++    size_t i = e->scan;
++    for (;;) {
++        for (; i + 4 <= e->pend.n; i++) {
++            const u8* q = e->pend.p + i;
++            if (q[0] == 0 && q[1] == 0 && q[2] == 1 && q[3] == 9) break;
++        }
++        if (i + 4 > e->pend.n) break;
++        if (!e->started) {
++            buf_drop(&e->pend, i);            /* bytes before the first delimiter */
++            au_begin(e);
++            i = 1;
++            continue;
++        }
++        if (i == 0) { i = 1; continue; }
++        if (!au_complete(e, i)) { e->scan = 0; return; }
++        au_begin(e);                          /* the delimiter starts the next AU */
++        i = 1;
++    }
++    if (!e->started && e->pend.n > 3) buf_drop(&e->pend, e->pend.n - 3);
++    e->scan = e->pend.n >= 3 ? e->pend.n - 3 : 0;
++    if (e->started && e->scan == 0) e->scan = 1;
++}
++
++static u32 atracx_au_size(const u8* p)
++{
++    const u32 v = ((u32)p[2] << 8 | p[3]) & 0x3FFu;
++    return v < 0x200u ? (v + 1u) * 8u + 8u : 0u;
++}
++
++static void parse_atracx(DmuxEs* e)
++{
++    for (;;) {
++        if (!e->started) {
++            size_t i = 0;
++            while (i + 2 <= e->pend.n && !(e->pend.p[i] == 0x0F && e->pend.p[i + 1] == 0xD0)) i++;
++            buf_drop(&e->pend, i);
++            if (e->pend.n < 2) return;
++            au_begin(e);
++        }
++        if (e->pend.n < 4) return;
++        const u32 size = atracx_au_size(e->pend.p);
++        if (!size) {                          /* not a frame header: resync */
++            e->started = 0;
++            buf_drop(&e->pend, 1);
++            continue;
++        }
++        if (e->pend.n < size) return;
++        if (!au_complete(e, size)) return;
++    }
++}
++
++static void es_feed(DmuxEs* e, const u8* p, size_t n)
++{
++    buf_append(&e->pend, p, n);
++    if (e->kind == ES_AVC) parse_avc(e);
++    else if (e->kind == ES_ATRACX) parse_atracx(e);
++}
++
++static int es_parse_pending(DmuxEs* e)
++{
++    if (e->kind == ES_AVC) parse_avc(e);
++    else if (e->kind == ES_ATRACX) parse_atracx(e);
++    return e->nready;
++}
++
++/* ---------------------------------------------------------------------------
++ * AU queue and ring (called with s_mx held)
++ * -----------------------------------------------------------------------*/
++static u32 ring_alloc(DmuxEs* e, u32 n)
++{
++    n = align_up(n ? n : 1, 0x10u);
++    if (e->qalloc == 0) e->wr = e->rd = e->ringLo;
++    if (e->wr >= e->rd) {
++        if (e->ringHi - e->wr >= n) { u32 a = e->wr; e->wr += n; return a; }
++        if (e->rd - e->ringLo > n) { e->wr = e->ringLo + n; return e->ringLo; }
++        return 0;
++    }
++    if (e->rd - e->wr > n) { u32 a = e->wr; e->wr += n; return a; }
++    return 0;
++}
++
++/* Queue ready[0]. 0: no room yet (wait), 1: queued. */
++static int es_push_ready(DmuxEs* e, u64 user_data, int for_flush)
++{
++    if (e->qalloc >= DMUX_AUQ - (for_flush ? 0u : 1u)) return 0;
++    u32 n = e->ready[0].n;
++    const u32 cap = e->ringHi - e->ringLo - 0x20u;
++    if (n > cap) {
++        printf("[cellDmux] AU of %u bytes is larger than the ES memory (%u): cut\n", n, cap);
++        n = cap;
++    }
++    const u32 addr = ring_alloc(e, n);
++    if (!addr) return 0;
++    memcpy(vm_ptr8(addr), e->ready[0].p, n);
++    const u32 slot = e->slotsEa + e->qback * DMUX_SLOT;
++    for (u32 o = 0; o < DMUX_SLOT; o += 4) vm_write32(slot + o, 0);
++    vm_write32(slot + 0x00, addr);
++    vm_write32(slot + 0x04, n);
++    vm_write32(slot + 0x08, n);                       /* auMaxSize */
++    vm_write8 (slot + 0x0C, (u8)(e->ready[0].rap ? 1 : 0));
++    vm_write64(slot + 0x10, user_data);
++    const u64 pts = e->ready[0].pts, dts = e->ready[0].dts;
++    vm_write32(slot + 0x18, pts == TS_NONE ? 0xFFFFFFFFu : (u32)(pts >> 32));
++    vm_write32(slot + 0x1C, pts == TS_NONE ? 0xFFFFFFFFu : (u32)pts);
++    vm_write32(slot + 0x20, dts == TS_NONE ? 0xFFFFFFFFu : (u32)(dts >> 32));
++    vm_write32(slot + 0x24, dts == TS_NONE ? 0xFFFFFFFFu : (u32)dts);
++    e->rec[e->qback].addr = addr;
++    e->rec[e->qback].size = n;
++    e->qback = (e->qback + 1u) % DMUX_AUQ;
++    e->qsize++;
++    e->qalloc++;
++    e->nFound++;
++    free(e->ready[0].p);
++    memmove(&e->ready[0], &e->ready[1], sizeof(e->ready[0]) * (size_t)(e->nready - 1));
++    e->nready--;
++    return 1;
++}
++
++/* ---------------------------------------------------------------------------
++ * The demux thread
++ * -----------------------------------------------------------------------*/
++static u64 pes_ts(const u8* q)
++{
++    return ((u64)((q[0] >> 1) & 7u) << 30) | ((u64)(((u32)q[1] << 8 | q[2]) >> 1) << 15) |
++           (u64)(((u32)q[3] << 8 | q[4]) >> 1);
++}
++
++static u32 be16p(const u8* p) { return (u32)p[0] << 8 | p[1]; }
++static u32 be32p(const u8* p) { return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
++
++static DmuxEs* es_find(Dmux* d, u32 sid, u32 psid)
++{
++    for (int j = 0; j < DMUX_ES_MAX; j++) {
++        DmuxEs* e = &d->es[j];
++        if (!e->used) continue;
++        if ((sid & 0xF0u) == 0xE0u ? e->sid == sid : (e->sid == 0xBDu && sid == 0xBDu && e->psid == psid))
++            return e;
++    }
++    return NULL;
++}
++
++/* One 2048-byte pack. Returns 1 for a program end code. */
++static int dmux_pack(Dmux* d, const u8* p, u32 n)
++{
++    if (n < 4) return 0;
++    const u32 code = be32p(p);
++    if (code == 0x000001B9u) return 1;
++    if (code != 0x000001BAu || n < 14) return 0;
++    u32 o = 14u + (p[13] & 7u);
++    if (o + 9 > n) return 0;
++    if (be32p(p + o) == 0x000001BBu) {
++        o += 6u + be16p(p + o + 4);
++        if (o + 9 > n) return 0;
++        if (be32p(p + o) == 0x000001BFu) {
++            const u32 len = 6u + be16p(p + o + 4);
++            if (o + 8 <= n) {
++                DmuxEs* v = es_find(d, 0xE0u | (be16p(p + o + 6) & 0xFu), 0);
++                if (v) v->rap = 1;
++            }
++            o += len;
++            if (o + 9 > n) return 0;
++        }
++    }
++    const u8* q = p + o;
++    if ((be32p(q) >> 8) != 1u) return 0;
++    const u32 sid = q[3];
++    const u32 plen = 6u + be16p(q + 4);
++    const u32 hlen = 9u + q[8];
++    if (o + plen > n || plen <= hlen) return 0;
++    const u8* data = q + hlen;
++    u32 dlen = plen - hlen;
++    DmuxEs* e = es_find(d, sid, sid == 0xBDu ? data[0] : 0);
++    if (!e) return 0;
++    if (q[7] & 0x80) e->pts = e->lastPts = pes_ts(q + 9);
++    { static unsigned n_v, n_a;                 /* the first time stamps of each kind */
++      unsigned* n = e->kind == ES_AVC ? &n_v : &n_a;
++      if ((q[7] & 0xC0) && *n < 6) { (*n)++;
++          printf("[cellDmux] PES 0x%02X/0x%02X %u bytes: PTS %llu%s\n", sid, e->psid, dlen,
++                 (unsigned long long)(q[7] & 0x80 ? pes_ts(q + 9) : 0), q[7] & 0x40 ? " (+DTS)" : ""); } }
++    if (q[7] & 0x40) e->dts = pes_ts(q + 14);
++    if (sid == 0xBDu) {                       /* private_stream_id + 3 header bytes */
++        if (dlen < 4) return 0;
++        data += 4; dlen -= 4;
++    }
++    es_feed(e, data, dlen);
++    return 0;
++}
++
++/* Queue every ready AU of every ES, calling AU_FOUND for each; waits for
++ * room. Returns with s_mx held; 0 if a reset/close interrupted it. */
++static int dmux_drain_ready(Dmux* d)
++{
++    for (;;) {
++        DmuxEs* e = NULL;
++        for (int j = 0; j < DMUX_ES_MAX && !e; j++)
++            if (d->es[j].used && d->es[j].nready) e = &d->es[j];
++        if (!e) return 1;
++        if (d->quit || d->reset_req) return 0;
++        if (!es_push_ready(e, d->userData, 0)) {
++            /* Waiting for room: say every 10 s which queue is full. */
++            struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 10;
++            if (pthread_cond_timedwait(&s_cv, &s_mx, &ts) != 0) {
++                for (int j = 0; j < DMUX_ES_MAX; j++) {
++                    const DmuxEs* x = &d->es[j];
++                    if (!x->used) continue;
++                    printf("[cellDmux] waiting for room for ES 0x%02X/0x%02X's AU: ES 0x%02X/0x%02X has %u AUs queued, "
++                           "%u not released, ring 0x%X-0x%X wr 0x%X rd 0x%X, %d ready; %u found, %u taken, %u released, "
++                           "last PES PTS %llu; stream byte 0x%X of 0x%X\n", e->sid, e->psid,
++                           x->sid, x->psid, x->qsize, x->qalloc, x->ringLo, x->ringHi, x->wr, x->rd, x->nready,
++                           x->nFound, x->nGot, x->nReleased, (unsigned long long)x->lastPts, d->sPos, d->sSize);
++                }
++            }
++            continue;
++        }
++        const u32 dea = d->ea, eea = e->ea, f = e->cbFunc, a = e->cbArg;
++        const u64 ud = d->userData;
++        pthread_mutex_unlock(&s_mx);
++        es_cb(dea, eea, f, a, CELL_DMUX_ES_MSG_TYPE_AU_FOUND, ud);
++        pthread_mutex_lock(&s_mx);
++        /* An ES with room in pend may now complete more AUs. */
++        if (e->used && !e->nready) es_parse_pending(e);
++    }
++}
++
++static void* dmux_thread(void* arg)
++{
++    Dmux* d = (Dmux*)arg;
++#ifdef __APPLE__
++    pthread_setname_np("cellDmux PAMF");
++#endif
++    pthread_mutex_lock(&s_mx);
++    while (!d->quit) {
++        /* Flushes (only while stopped). */
++        int did = 0;
++        for (int j = 0; j < DMUX_ES_MAX; j++) {
++            DmuxEs* e = &d->es[j];
++            if (!e->used || !e->flush_req) continue;
++            e->flush_req = 0;
++            if (e->started && e->pend.n) {
++                const size_t n = e->pend.n;
++                if (au_complete(e, n)) {
++                    while (e->used && e->nready && !d->quit) {
++                        if (es_push_ready(e, d->userData, 1)) {
++                            const u32 dea = d->ea, eea = e->ea, f = e->cbFunc, a = e->cbArg;
++                            const u64 ud = d->userData;
++                            pthread_mutex_unlock(&s_mx);
++                            es_cb(dea, eea, f, a, CELL_DMUX_ES_MSG_TYPE_AU_FOUND, ud);
++                            pthread_mutex_lock(&s_mx);
++                        } else {
++                            pthread_cond_wait(&s_cv, &s_mx);
++                        }
++                    }
++                }
++            }
++            if (!e->used) continue;
++            e->started = 0; e->pend.n = 0; e->scan = 0;
++            const u32 dea = d->ea, eea = e->ea, f = e->cbFunc, a = e->cbArg;
++            const u64 ud = d->userData;
++            pthread_mutex_unlock(&s_mx);
++            es_cb(dea, eea, f, a, CELL_DMUX_ES_MSG_TYPE_FLUSH_DONE, ud);
++            pthread_mutex_lock(&s_mx);
++            did = 1;
++        }
++        if (did) continue;
++        if (!d->running) { pthread_cond_wait(&s_cv, &s_mx); continue; }
++
++        if (d->reset_req || d->sPos >= d->sSize) {
++            if (d->reset_req) {
++                for (int j = 0; j < DMUX_ES_MAX; j++)
++                    if (d->es[j].used) es_clear_parser(&d->es[j]);
++                d->reset_req = 0;
++            }
++            d->running = 0;
++            const u32 dea = d->ea, f = d->cbFunc, a = d->cbArg;
++            const u64 ud = d->userData;
++            pthread_mutex_unlock(&s_mx);
++            dmux_cb(dea, f, a, CELL_DMUX_MSG_TYPE_DEMUX_DONE, ud);
++            pthread_mutex_lock(&s_mx);
++            d->done_count++;
++            pthread_cond_broadcast(&s_cv);
++            continue;
++        }
++        const u32 n = d->sSize - d->sPos < 0x800u ? d->sSize - d->sPos : 0x800u;
++        const u8* p = vm_ptr8(d->sAddr + d->sPos);
++        d->sPos += n;
++        if (dmux_pack(d, p, n)) {
++            const u32 dea = d->ea, f = d->cbFunc, a = d->cbArg;
++            const u64 ud = d->userData;
++            pthread_mutex_unlock(&s_mx);
++            dmux_cb(dea, f, a, CELL_DMUX_MSG_TYPE_PROG_END_CODE, ud);
++            pthread_mutex_lock(&s_mx);
++        }
++        dmux_drain_ready(d);
++    }
++    pthread_mutex_unlock(&s_mx);
++    return NULL;
++}
++
++/* ---------------------------------------------------------------------------
++ * Attribute and open calls (argument checks as libdmux makes them)
++ * -----------------------------------------------------------------------*/
++static s32 query_attr_common(u32 demuxerAttr)
++{
++    if (!dmux_core_enabled()) {
++        printf("[cellDmux] QueryAttr: no PAMF demuxer core -> FATAL (PS3_DMUX_PAMF=1 enables it)\n");
++        return (s32)CELL_DMUX_ERROR_FATAL;
++    }
++    vm_write32(demuxerAttr + 0, dmux_attr_mem_size());
++    vm_write32(demuxerAttr + 4, 0x260000u);   /* demuxerVerUpper */
++    vm_write32(demuxerAttr + 8, 0x280000u);   /* demuxerVerLower: the PAMF core's version */
++    printf("[cellDmux] QueryAttr: memSize 0x%X\n", dmux_attr_mem_size());
++    return CELL_OK;
++}
+ 
+ s32 cellDmuxQueryAttr(u32 demuxerType, u32 demuxerAttr)
+ {
+     if (!demuxerType || !demuxerAttr || vm_read32(demuxerType) != DMUX_STREAM_TYPE_PAMF)
+         return (s32)CELL_DMUX_ERROR_ARG;
+-    printf("[cellDmux] QueryAttr: no PAMF demuxer core -> FATAL\n");
+-    return (s32)CELL_DMUX_ERROR_FATAL;
++    return query_attr_common(demuxerAttr);
+ }
+ 
+ s32 cellDmuxQueryAttr2(u32 demuxerType2, u32 demuxerAttr)
+ {
+     if (!demuxerType2 || !demuxerAttr || vm_read32(demuxerType2) != DMUX_STREAM_TYPE_PAMF)
+         return (s32)CELL_DMUX_ERROR_ARG;
+-    printf("[cellDmux] QueryAttr2: no PAMF demuxer core -> FATAL\n");
+-    return (s32)CELL_DMUX_ERROR_FATAL;
++    return query_attr_common(demuxerAttr);
++}
++
++static s32 dmux_open(u32 mem, u32 memSize, u32 demuxerCb, u32 demuxerHandle, const char* who)
++{
++    if (!dmux_core_enabled()) {
++        printf("[cellDmux] %s: no PAMF demuxer core -> FATAL (PS3_DMUX_PAMF=1 enables it)\n", who);
++        return (s32)CELL_DMUX_ERROR_FATAL;
++    }
++    const u32 h = align_up(mem, 0x10u);
++    if (memSize < (h - mem) + 0x100u)
++        return (s32)CELL_DMUX_ERROR_ARG;
++    pthread_mutex_lock(&s_mx);
++    Dmux* d = NULL;
++    for (int i = 0; i < DMUX_MAX && !d; i++)
++        if (!s_dmux[i].used && !s_dmux[i].th_started) d = &s_dmux[i];
++    if (!d) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_FATAL; }
++    for (int j = 0; j < DMUX_ES_MAX; j++) free(d->es[j].pend.p);
++    memset(d, 0, sizeof(*d));
++    d->used = 1;
++    d->ea = h;
++    d->cbFunc = vm_read32(demuxerCb);
++    d->cbArg = vm_read32(demuxerCb + 4);
++    for (u32 o = 0; o < 0x100u; o += 4) vm_write32(h + o, 0);
++    vm_write32(h, h);                                  /* _this, as libdmux keeps it */
++    if (pthread_create(&d->th, NULL, dmux_thread, d) != 0) {
++        d->used = 0;
++        pthread_mutex_unlock(&s_mx);
++        return (s32)CELL_DMUX_ERROR_FATAL;
++    }
++    d->th_started = 1;
++    pthread_mutex_unlock(&s_mx);
++    vm_write32(demuxerHandle, h);
++    printf("[cellDmux] %s -> handle 0x%08X (callback 0x%08X)\n", who, h, d->cbFunc);
++    return CELL_OK;
++}
++
++/* CellDmuxResource: memAddr 0, memSize 4, ppuThreadPriority 8,
++ * ppuThreadStackSize 0xC, spuThreadPriority 0x10, numOfSpus 0x14. */
++s32 cellDmuxOpen(u32 demuxerType, u32 demuxerResource, u32 demuxerCb, u32 demuxerHandle)
++{
++    if (!demuxerType || vm_read32(demuxerType) != DMUX_STREAM_TYPE_PAMF ||
++        !demuxerResource || !vm_read32(demuxerResource) ||
++        vm_read32(demuxerResource + 4) == 0xFFFFFFFFu ||
++        vm_read32(demuxerResource + 0xC) == 0xFFFFFFFFu ||
++        !demuxerCb || !vm_read32(demuxerCb) || !demuxerHandle)
++        return (s32)CELL_DMUX_ERROR_ARG;
++    return dmux_open(vm_read32(demuxerResource), vm_read32(demuxerResource + 4),
++                     demuxerCb, demuxerHandle, "Open");
+ }
+ 
+ /* CellDmuxResourceEx: memAddr 0, memSize 4, ppuThreadPriority 8,
+@@ -90,15 +673,12 @@ s32 cellDmuxOpenEx(u32 demuxerType, u32 demuxerResourceEx, u32 demuxerCb, u32 de
+         vm_read32(demuxerResourceEx + 0x1C) == 0 ||
+         !demuxerCb || !demuxerHandle)
+         return (s32)CELL_DMUX_ERROR_ARG;
+-    printf("[cellDmux] OpenEx: no PAMF demuxer core -> FATAL\n");
+-    return (s32)CELL_DMUX_ERROR_FATAL;
++    return dmux_open(vm_read32(demuxerResourceEx), vm_read32(demuxerResourceEx + 4),
++                     demuxerCb, demuxerHandle, "OpenEx");
+ }
+ 
+ /* CellDmuxResource2: isResourceEx (b8) at 0, then at 4 either a
+- * CellDmuxResource (memAddr 0, memSize 4, ppuThreadPriority 8,
+- * ppuThreadStackSize 0xC, ...) or a CellDmuxResourceEx (as above). Checked
+- * as libdmux does (review M-6): the callback function too, and each field of
+- * whichever resource it carries. */
++ * CellDmuxResource or a CellDmuxResourceEx (as above). */
+ s32 cellDmuxOpen2(u32 demuxerType2, u32 demuxerResource2, u32 demuxerCb, u32 demuxerHandle)
+ {
+     if (!demuxerType2 || vm_read32(demuxerType2) != DMUX_STREAM_TYPE_PAMF ||
+@@ -111,250 +691,251 @@ s32 cellDmuxOpen2(u32 demuxerType2, u32 demuxerResource2, u32 demuxerCb, u32 dem
+         (!vm_read32(r + 0x10) || vm_read32(r + 0x1C) == 0 ||
+          ((((u64)vm_read32(r + 0x14) << 32) | vm_read32(r + 0x18)) & 0xF0F0F0F0F0F0F0F0ull) != 0))
+         return (s32)CELL_DMUX_ERROR_ARG;
+-    printf("[cellDmux] Open2: no PAMF demuxer core -> FATAL\n");
+-    return (s32)CELL_DMUX_ERROR_FATAL;
++    return dmux_open(vm_read32(r), vm_read32(r + 4), demuxerCb, demuxerHandle, "Open2");
+ }
+ 
+-s32 cellDmuxOpen(const CellDmuxType* type, const CellDmuxResource* res,
+-                  CellDmuxCbMsg cbFunc, void* cbArg, CellDmuxHandle* handle)
++s32 cellDmuxClose(u32 demuxerHandle)
+ {
+-    (void)res;
+-
+-    printf("[cellDmux] Open(streamType=%u)\n",
+-           type ? vm_read32(GUEST_EA(type)) : 0);   /* streamType */
+-
+-    if (!type || !handle)
+-        return (s32)CELL_DMUX_ERROR_ARG;
+-
+-    for (int i = 0; i < CELL_DMUX_MAX_HANDLES; i++) {
+-        if (!s_dmux[i].in_use) {
+-            s_dmux[i].in_use = 1;
+-            s_dmux[i].cbFunc = cbFunc;
+-            s_dmux[i].cbArg = cbArg;
+-            s_dmux[i].streamType = vm_read32(GUEST_EA(type));
+-            s_dmux[i].streamAddr = 0;
+-            s_dmux[i].streamSize = 0;
+-            s_dmux[i].userData = 0;
+-            s_dmux[i].auSeqNo = 0;
+-            vm_write32((u32)(uintptr_t)handle, (u32)i);
+-            printf("[cellDmux] Open -> handle=%u\n", i);
+-            return CELL_OK;
+-        }
++    pthread_mutex_lock(&s_mx);
++    Dmux* d = dmux_of(demuxerHandle);
++    if (!d) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_ARG; }
++    d->quit = 1;
++    pthread_cond_broadcast(&s_cv);
++    pthread_mutex_unlock(&s_mx);
++    pthread_join(d->th, NULL);
++    pthread_mutex_lock(&s_mx);
++    for (int j = 0; j < DMUX_ES_MAX; j++) {
++        es_clear_parser(&d->es[j]);
++        free(d->es[j].pend.p);
++        d->es[j].pend.p = NULL; d->es[j].pend.cap = 0;
++        d->es[j].used = 0;
+     }
+-    return (s32)CELL_DMUX_ERROR_BUSY;
++    d->used = 0;
++    d->th_started = 0;
++    pthread_mutex_unlock(&s_mx);
++    printf("[cellDmux] Close(0x%08X)\n", demuxerHandle);
++    return CELL_OK;
+ }
+ 
+-s32 cellDmuxClose(CellDmuxHandle handle)
++/* ---------------------------------------------------------------------------
++ * Data feeding
++ * -----------------------------------------------------------------------*/
++s32 cellDmuxSetStream(u32 demuxerHandle, u32 streamAddress, u32 streamSize,
++                      u32 discontinuity, u64 userData)
+ {
+-    printf("[cellDmux] Close(handle=%u)\n", handle);
++    if (!streamSize || streamSize == 0xFFFFFFFFu) return (s32)CELL_DMUX_ERROR_ARG;
++    pthread_mutex_lock(&s_mx);
++    Dmux* d = dmux_of(demuxerHandle);
++    if (!d) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_ARG; }
++    if (d->running) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_BUSY; }
++    if (discontinuity & 0xFFu)
++        for (int j = 0; j < DMUX_ES_MAX; j++)
++            if (d->es[j].used) { d->es[j].pend.n = 0; d->es[j].started = 0; d->es[j].scan = 0; }
++    /* PS3_DMUX_DUMP=<file>: append every stream buffer to a file, to study a
++     * title's stream offline (dev only; a movie's bytes must never be kept). */
++    { static const char* dump = (const char*)1;
++      if (dump == (const char*)1) dump = getenv("PS3_DMUX_DUMP");
++      if (dump && *dump) { FILE* f = fopen(dump, "ab");
++          if (f) { fwrite(vm_ptr8(streamAddress), 1, streamSize, f); fclose(f); } } }
++    d->sAddr = streamAddress;
++    d->sSize = streamSize;
++    d->sPos = 0;
++    d->userData = userData;
++    d->running = 1;
++    { static unsigned n = 0;
++      if (n++ < 4) printf("[cellDmux] SetStream(0x%08X, addr 0x%08X, 0x%X bytes, discontinuity %u)\n",
++                          demuxerHandle, streamAddress, streamSize, discontinuity & 0xFFu); }
++    pthread_cond_broadcast(&s_cv);
++    pthread_mutex_unlock(&s_mx);
++    return CELL_OK;
++}
+ 
+-    if (handle >= CELL_DMUX_MAX_HANDLES || !s_dmux[handle].in_use)
+-        return (s32)CELL_DMUX_ERROR_ARG;
++s32 cellDmuxResetStream(u32 demuxerHandle)
++{
++    pthread_mutex_lock(&s_mx);
++    Dmux* d = dmux_of(demuxerHandle);
++    if (!d) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_ARG; }
++    if (!d->running) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_SEQ; }
++    d->reset_req = 1;
++    pthread_cond_broadcast(&s_cv);
++    pthread_mutex_unlock(&s_mx);
++    return CELL_OK;
++}
+ 
+-    /* Close associated ES handles */
+-    for (int i = 0; i < CELL_DMUX_MAX_ES; i++) {
+-        if (s_es[i].in_use && s_es[i].dmuxId == handle)
+-            s_es[i].in_use = 0;
++s32 cellDmuxResetStreamAndWaitDone(u32 demuxerHandle)
++{
++    pthread_mutex_lock(&s_mx);
++    Dmux* d = dmux_of(demuxerHandle);
++    if (!d) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_ARG; }
++    if (d->running) {
++        d->reset_req = 1;
++        pthread_cond_broadcast(&s_cv);
++        while (d->used && d->running && !d->quit) pthread_cond_wait(&s_cv, &s_mx);
+     }
+-
+-    s_dmux[handle].in_use = 0;
++    pthread_mutex_unlock(&s_mx);
+     return CELL_OK;
+ }
+ 
+ /* ---------------------------------------------------------------------------
+  * ES management
+  * -----------------------------------------------------------------------*/
+-
+-s32 cellDmuxEnableEs(CellDmuxHandle handle, const CellDmuxEsFilterId* esFilterId,
+-                      const CellDmuxEsResource* esRes,
+-                      CellDmuxCbEsMsg esCbFunc, void* esCbArg,
+-                      CellDmuxEsHandle* esHandle)
++static s32 query_es(u32 esFilterId, u32 esSpecificInfo, u32* size, int* kind)
+ {
+-    (void)esRes;
+-
+-    printf("[cellDmux] EnableEs(dmux=%u, major=%u, minor=%u)\n",
+-           handle,
+-           esFilterId ? vm_read32(GUEST_EA(esFilterId)
+-                        + (u32)offsetof(CellDmuxEsFilterId, filterIdMajor)) : 0,
+-           esFilterId ? vm_read32(GUEST_EA(esFilterId)
+-                        + (u32)offsetof(CellDmuxEsFilterId, filterIdMinor)) : 0);
+-
+-    if (handle >= CELL_DMUX_MAX_HANDLES || !s_dmux[handle].in_use)
+-        return (s32)CELL_DMUX_ERROR_ARG;
+-    if (!esFilterId || !esHandle)
+-        return (s32)CELL_DMUX_ERROR_ARG;
+-
+-    for (int i = 0; i < CELL_DMUX_MAX_ES; i++) {
+-        if (!s_es[i].in_use) {
+-            s_es[i].in_use = 1;
+-            s_es[i].dmuxId = handle;
+-            guest_struct_load(&s_es[i].filterId, GUEST_EA(esFilterId),
+-                              (u32)sizeof(s_es[i].filterId));
+-            s_es[i].esCbFunc = esCbFunc;
+-            s_es[i].esCbArg = esCbArg;
+-            s_es[i].hasAu = 0;
+-            memset(&s_es[i].currentAu, 0, sizeof(CellDmuxAuInfo));
+-            vm_write32((u32)(uintptr_t)esHandle, (u32)i);
+-            return CELL_OK;
+-        }
++    const u32 major = vm_read32(esFilterId), minor = vm_read32(esFilterId + 4);
++    const u32 avc = vm_read32(esFilterId + 8);
++    *kind = es_kind(major, minor, avc);
++    *size = dmux_es_mem_size(*kind, esSpecificInfo);
++    if (*kind == ES_INVALID) return (s32)CELL_DMUX_ERROR_ARG;
++    if (!*size) {
++        printf("[cellDmux] ES 0x%02X/0x%02X: this core does not split that stream type -> FATAL\n", major, minor);
++        return (s32)CELL_DMUX_ERROR_FATAL;
+     }
+-    return (s32)CELL_DMUX_ERROR_BUSY;
++    return CELL_OK;
+ }
+ 
+-s32 cellDmuxDisableEs(CellDmuxEsHandle esHandle)
++s32 cellDmuxQueryEsAttr(u32 demuxerType, u32 esFilterId, u32 esSpecificInfo, u32 esAttr)
+ {
+-    printf("[cellDmux] DisableEs(es=%u)\n", esHandle);
+-
+-    if (esHandle >= CELL_DMUX_MAX_ES || !s_es[esHandle].in_use)
++    if (!demuxerType || vm_read32(demuxerType) != DMUX_STREAM_TYPE_PAMF || !esFilterId || !esAttr)
+         return (s32)CELL_DMUX_ERROR_ARG;
+-
+-    s_es[esHandle].in_use = 0;
++    u32 size; int kind;
++    s32 rc = query_es(esFilterId, esSpecificInfo, &size, &kind);
++    if (rc != CELL_OK) return rc;
++    vm_write32(esAttr, size);
+     return CELL_OK;
+ }
+ 
+-/* ---------------------------------------------------------------------------
+- * Data feeding
+- * -----------------------------------------------------------------------*/
+-
+-s32 cellDmuxSetStream(CellDmuxHandle handle, u32 streamAddr, u32 streamSize,
+-                       b8 discontinuity, u64 userData)
++s32 cellDmuxQueryEsAttr2(u32 demuxerType2, u32 esFilterId, u32 esSpecificInfo, u32 esAttr)
+ {
+-    printf("[cellDmux] SetStream(handle=%u, addr=0x%X, size=%u, discont=%d)\n",
+-           handle, streamAddr, streamSize, discontinuity);
++    return cellDmuxQueryEsAttr(demuxerType2, esFilterId, esSpecificInfo, esAttr);
++}
+ 
+-    if (handle >= CELL_DMUX_MAX_HANDLES || !s_dmux[handle].in_use)
++s32 cellDmuxEnableEs(u32 demuxerHandle, u32 esFilterId, u32 esResourceInfo,
++                     u32 esCb, u32 esSpecificInfo, u32 esHandle)
++{
++    if (!esFilterId || !esResourceInfo || !vm_read32(esResourceInfo) ||
++        vm_read32(esResourceInfo + 4) == 0xFFFFFFFFu ||
++        !esCb || !vm_read32(esCb) || !esHandle)
+         return (s32)CELL_DMUX_ERROR_ARG;
+-
+-    DmuxSlot* dmux = &s_dmux[handle];
+-
+-    /* Track the stream data */
+-    dmux->streamAddr = streamAddr;
+-    dmux->streamSize = streamSize;
+-    dmux->userData = userData;
+-
+-    if (discontinuity) {
+-        /* On discontinuity, reset AU sequence and clear pending AUs */
+-        dmux->auSeqNo = 0;
+-        for (int i = 0; i < CELL_DMUX_MAX_ES; i++) {
+-            if (s_es[i].in_use && s_es[i].dmuxId == handle)
+-                s_es[i].hasAu = 0;
+-        }
+-    }
+-
+-    /*
+-     * Synthesize one AU per enabled ES from the entire stream buffer.
+-     * Real demux would parse PES/MPEG-TS headers; here we present the
+-     * whole input as a single Access Unit per elementary stream, which
+-     * is sufficient for games that simply shuttle data through the
+-     * demux -> vdec/adec pipeline.
+-     */
+-    for (int i = 0; i < CELL_DMUX_MAX_ES; i++) {
+-        if (!s_es[i].in_use || s_es[i].dmuxId != handle)
+-            continue;
+-
+-        DmuxEsSlot* es = &s_es[i];
+-
+-        /* Fill in AU info — treat entire stream as one AU */
+-        es->currentAu.auAddr = streamAddr;
+-        es->currentAu.auSize = streamSize;
+-        es->currentAu.pts    = (u64)dmux->auSeqNo * 3003; /* ~29.97 fps tick */
+-        es->currentAu.dts    = es->currentAu.pts;
+-        es->currentAu.userData = userData;
+-        es->currentAu.isRap  = (dmux->auSeqNo == 0) ? 1 : 0;
+-        es->currentAu.reserved = 0;
+-        es->hasAu = 1;
+-
+-        printf("[cellDmux] ES %d: AU_FOUND (addr=0x%X, size=%u, pts=%llu)\n",
+-               i, streamAddr, streamSize, (unsigned long long)es->currentAu.pts);
+-
+-        /* Fire AU_FOUND callback */
+-        if (es->esCbFunc)
+-            es->esCbFunc(handle, (u32)i,
+-                         CELL_DMUX_ES_MSG_TYPE_AU_FOUND,
+-                         0, es->esCbArg);
+-    }
+-
+-    dmux->auSeqNo++;
+-
+-    /* Signal demux completion after all ES callbacks have fired */
+-    if (dmux->cbFunc)
+-        dmux->cbFunc(handle, CELL_DMUX_MSG_TYPE_DEMUX_DONE,
+-                     0, dmux->cbArg);
+-
++    u32 need; int kind;
++    s32 rc = query_es(esFilterId, esSpecificInfo, &need, &kind);
++    if (rc != CELL_OK) return rc;
++    const u32 mem = vm_read32(esResourceInfo), memSize = vm_read32(esResourceInfo + 4);
++    if (memSize < need) return (s32)CELL_DMUX_ERROR_ARG;
++    pthread_mutex_lock(&s_mx);
++    Dmux* d = dmux_of(demuxerHandle);
++    if (!d) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_ARG; }
++    const u32 sid = vm_read32(esFilterId), psid = vm_read32(esFilterId + 4);
++    if (es_find(d, sid, psid)) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_ARG; }
++    DmuxEs* e = NULL;
++    for (int j = 0; j < DMUX_ES_MAX && !e; j++)
++        if (!d->es[j].used) e = &d->es[j];
++    if (!e) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_ARG; }
++    Buf keep = e->pend;
++    memset(e, 0, sizeof(*e));
++    e->pend.p = keep.p; e->pend.cap = keep.cap;
++    e->used = 1;
++    e->d = d;
++    e->ea = align_up(mem, 0x10u);
++    e->sid = sid; e->psid = psid; e->kind = kind;
++    e->cbFunc = vm_read32(esCb);
++    e->cbArg = vm_read32(esCb + 4);
++    e->slotsEa = e->ea + DMUX_ES_HDR;
++    e->ringLo = align_up(e->slotsEa + DMUX_AUQ * DMUX_SLOT, 0x80u);
++    e->ringHi = (mem + memSize) & ~0xFu;
++    e->pts = e->dts = TS_NONE;
++    es_clear_queue(e);
++    for (u32 o = 0; o < DMUX_ES_HDR; o += 4) vm_write32(e->ea + o, 0);
++    vm_write32(e->ea + 0x14, e->ea);                   /* _this */
++    vm_write32(e->ea + 0x20, d->ea);                   /* dmux_handle */
++    for (u32 i = 0; i < DMUX_AUQ; i++)                 /* each AU info's specific info */
++        for (u32 o = 0; o < DMUX_SLOT; o += 4) vm_write32(e->slotsEa + i * DMUX_SLOT + o, 0);
++    pthread_mutex_unlock(&s_mx);
++    vm_write32(esHandle, e->ea);
++    printf("[cellDmux] EnableEs(0x%02X/0x%02X%s) -> 0x%08X, AU memory 0x%X bytes\n",
++           sid, psid, kind == ES_AVC ? " AVC" : kind == ES_ATRACX ? " ATRAC3plus" : "",
++           e->ea, e->ringHi - e->ringLo);
+     return CELL_OK;
+ }
+ 
+-s32 cellDmuxResetStream(CellDmuxHandle handle)
++s32 cellDmuxDisableEs(u32 esHandle)
+ {
+-    printf("[cellDmux] ResetStream(handle=%u)\n", handle);
+-
+-    if (handle >= CELL_DMUX_MAX_HANDLES || !s_dmux[handle].in_use)
+-        return (s32)CELL_DMUX_ERROR_ARG;
+-
+-    /* Clear pending AUs from all ES handles and reset stream tracking */
+-    for (int i = 0; i < CELL_DMUX_MAX_ES; i++) {
+-        if (s_es[i].in_use && s_es[i].dmuxId == handle)
+-            s_es[i].hasAu = 0;
+-    }
+-    s_dmux[handle].streamAddr = 0;
+-    s_dmux[handle].streamSize = 0;
+-    s_dmux[handle].auSeqNo = 0;
+-
++    pthread_mutex_lock(&s_mx);
++    DmuxEs* e = es_of(esHandle);
++    if (!e) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_ARG; }
++    es_clear_parser(e);
++    e->used = 0;
++    pthread_cond_broadcast(&s_cv);
++    pthread_mutex_unlock(&s_mx);
+     return CELL_OK;
+ }
+ 
+-s32 cellDmuxResetStreamAndWaitDone(CellDmuxHandle handle)
++s32 cellDmuxResetEs(u32 esHandle)
+ {
+-    return cellDmuxResetStream(handle);
++    pthread_mutex_lock(&s_mx);
++    DmuxEs* e = es_of(esHandle);
++    if (!e) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_ARG; }
++    if (e->d->running) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_SEQ; }
++    es_clear_parser(e);
++    es_clear_queue(e);
++    pthread_cond_broadcast(&s_cv);
++    pthread_mutex_unlock(&s_mx);
++    return CELL_OK;
+ }
+ 
+ /* ---------------------------------------------------------------------------
+  * AU retrieval
+  * -----------------------------------------------------------------------*/
+-
+-s32 cellDmuxGetAu(CellDmuxEsHandle esHandle, CellDmuxAuInfo** auInfo, u32* auInfoNum)
++static s32 pop_au(u32 esHandle, u32 auInfo, u32 auSpecificInfo, int peek)
+ {
+-    if (esHandle >= CELL_DMUX_MAX_ES || !s_es[esHandle].in_use)
+-        return (s32)CELL_DMUX_ERROR_ARG;
+-
+-    if (!s_es[esHandle].hasAu)
+-        return (s32)CELL_DMUX_ERROR_EMPTY;
+-
+-    if (auInfo)
+-        *auInfo = &s_es[esHandle].currentAu;
+-    if (auInfoNum)
+-        vm_write32((u32)(uintptr_t)auInfoNum, (u32)1);
+-
++    pthread_mutex_lock(&s_mx);
++    DmuxEs* e = es_of(esHandle);
++    if (!e) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_ARG; }
++    if (!e->qsize) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_EMPTY; }
++    const u32 slot = e->slotsEa + e->qfront * DMUX_SLOT;
++    if (auInfo) vm_write32(auInfo, slot);
++    if (auSpecificInfo) vm_write32(auSpecificInfo, slot + DMUX_SPEC_OFF);
++    if (!peek) {
++        e->qfront = (e->qfront + 1u) % DMUX_AUQ;
++        e->qsize--;
++        e->nGot++;
++    }
++    pthread_mutex_unlock(&s_mx);
+     return CELL_OK;
+ }
+ 
+-s32 cellDmuxPeekAu(CellDmuxEsHandle esHandle, CellDmuxAuInfo** auInfo, u32* auInfoNum)
+-{
+-    return cellDmuxGetAu(esHandle, auInfo, auInfoNum);
+-}
++s32 cellDmuxGetAu(u32 esHandle, u32 auInfo, u32 auSpecificInfo)    { return pop_au(esHandle, auInfo, auSpecificInfo, 0); }
++s32 cellDmuxPeekAu(u32 esHandle, u32 auInfo, u32 auSpecificInfo)   { return pop_au(esHandle, auInfo, auSpecificInfo, 1); }
++s32 cellDmuxGetAuEx(u32 esHandle, u32 auInfoEx, u32 auSpecificInfo)  { return pop_au(esHandle, auInfoEx, auSpecificInfo, 0); }
++s32 cellDmuxPeekAuEx(u32 esHandle, u32 auInfoEx, u32 auSpecificInfo) { return pop_au(esHandle, auInfoEx, auSpecificInfo, 1); }
+ 
+-s32 cellDmuxReleaseAu(CellDmuxEsHandle esHandle)
++s32 cellDmuxReleaseAu(u32 esHandle)
+ {
+-    if (esHandle >= CELL_DMUX_MAX_ES || !s_es[esHandle].in_use)
+-        return (s32)CELL_DMUX_ERROR_ARG;
+-
+-    s_es[esHandle].hasAu = 0;
++    pthread_mutex_lock(&s_mx);
++    DmuxEs* e = es_of(esHandle);
++    if (!e) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_ARG; }
++    if (!e->qalloc) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_SEQ; }
++    e->qrel = (e->qrel + 1u) % DMUX_AUQ;
++    e->qalloc--;
++    e->nReleased++;
++    if (e->qalloc < e->qsize) {                        /* released before it was taken */
++        e->qfront = (e->qfront + 1u) % DMUX_AUQ;
++        e->qsize--;
++    }
++    if (e->qalloc) e->rd = e->rec[e->qrel].addr;
++    else e->wr = e->rd = e->ringLo;
++    pthread_cond_broadcast(&s_cv);
++    pthread_mutex_unlock(&s_mx);
+     return CELL_OK;
+ }
+ 
+-s32 cellDmuxFlushEs(CellDmuxEsHandle esHandle)
++s32 cellDmuxFlushEs(u32 esHandle)
+ {
+-    printf("[cellDmux] FlushEs(es=%u)\n", esHandle);
+-
+-    if (esHandle >= CELL_DMUX_MAX_ES || !s_es[esHandle].in_use)
+-        return (s32)CELL_DMUX_ERROR_ARG;
+-
+-    s_es[esHandle].hasAu = 0;
+-
+-    if (s_es[esHandle].esCbFunc)
+-        s_es[esHandle].esCbFunc(s_es[esHandle].dmuxId, esHandle,
+-                                 CELL_DMUX_ES_MSG_TYPE_FLUSH_DONE,
+-                                 0, s_es[esHandle].esCbArg);
+-
++    pthread_mutex_lock(&s_mx);
++    DmuxEs* e = es_of(esHandle);
++    if (!e) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_ARG; }
++    if (e->d->running) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_SEQ; }
++    e->flush_req = 1;
++    pthread_cond_broadcast(&s_cv);
++    pthread_mutex_unlock(&s_mx);
+     return CELL_OK;
+ }
+diff --git a/libs/codec/cellDmux.h b/libs/codec/cellDmux.h
+index 394f7f7..efa6ecc 100644
+--- a/libs/codec/cellDmux.h
++++ b/libs/codec/cellDmux.h
+@@ -3,6 +3,10 @@
+  *
+  * AV stream demultiplexer. Splits multiplexed PAMF streams into
+  * individual elementary streams (ES) for feeding to cellVdec/cellAdec.
++ *
++ * Every entry point takes the SDK's guest ABI: pointers are guest EAs,
++ * handles are guest addresses inside the memory the title gave the demuxer,
++ * callbacks are guest OPDs called through g_ps3_guest_caller.
+  */
+ 
+ #ifndef PS3RECOMP_CELL_DMUX_H
+@@ -24,117 +28,61 @@ extern "C" {
+ #define CELL_DMUX_ERROR_EMPTY          0x80610204
+ #define CELL_DMUX_ERROR_FATAL          0x80610205
+ 
+-/* ---------------------------------------------------------------------------
+- * Constants
+- * -----------------------------------------------------------------------*/
+-#define CELL_DMUX_MAX_HANDLES          8
+-#define CELL_DMUX_MAX_ES               16
+-
+-/* Demux types */
+-#define CELL_DMUX_TYPE_PAMF            0
+-
+-/* ES message types (delivered via callback) */
++/* Demux message types (CellDmuxMsg.msgType) */
+ #define CELL_DMUX_MSG_TYPE_DEMUX_DONE      0
+ #define CELL_DMUX_MSG_TYPE_FATAL_ERR       1
+ #define CELL_DMUX_MSG_TYPE_PROG_END_CODE   2
+ 
++/* ES message types (CellDmuxEsMsg.msgType) */
+ #define CELL_DMUX_ES_MSG_TYPE_AU_FOUND     0
+ #define CELL_DMUX_ES_MSG_TYPE_FLUSH_DONE   1
+ 
+-/* ---------------------------------------------------------------------------
+- * Types
+- * -----------------------------------------------------------------------*/
+-
+ typedef u32 CellDmuxHandle;
+ typedef u32 CellDmuxEsHandle;
+ 
+-typedef struct CellDmuxType {
+-    u32 streamType;
+-    u32 reserved[3];
+-} CellDmuxType;
+-
+-typedef struct CellDmuxResource {
+-    u32 memAddr;
+-    u32 memSize;
+-    u32 ppuThreadPrio;
+-    u32 ppuThreadStackSize;
+-    u32 spuThreadPrio;
+-    u32 numOfSpus;
+-} CellDmuxResource;
+-
+-typedef struct CellDmuxEsFilterId {
+-    u8 filterIdMajor;
+-    u8 filterIdMinor;
+-    u8 supplementalInfo1;
+-    u8 supplementalInfo2;
+-} CellDmuxEsFilterId;
+-
+-typedef struct CellDmuxEsResource {
+-    u32 memAddr;
+-    u32 memSize;
+-} CellDmuxEsResource;
+-
+-typedef struct CellDmuxAuInfo {
+-    u32 auAddr;
+-    u32 auSize;
+-    u64 pts;
+-    u64 dts;
+-    u64 userData;
+-    u32 isRap;       /* random access point */
+-    u32 reserved;
+-} CellDmuxAuInfo;
+-
+-typedef struct CellDmuxAuInfoEx {
+-    u32 auAddr;
+-    u32 auSize;
+-    u64 pts;
+-    u64 dts;
+-    u64 userData;
+-    u32 isRap;
+-    u32 reserved;
+-    u32 auSpecificInfo;
+-} CellDmuxAuInfoEx;
+-
+-/* Callback types */
+-typedef u32 (*CellDmuxCbMsg)(u32 handle, u32 msgType, u32 msgData, void* cbArg);
+-typedef u32 (*CellDmuxCbEsMsg)(u32 handle, u32 esHandle, u32 msgType,
+-                                 u32 msgData, void* cbArg);
+-
+-/* ---------------------------------------------------------------------------
+- * Functions
+- * -----------------------------------------------------------------------*/
+-
+-/* Demuxer lifecycle */
+-s32 cellDmuxOpen(const CellDmuxType* type, const CellDmuxResource* res,
+-                  CellDmuxCbMsg cbFunc, void* cbArg, CellDmuxHandle* handle);
+-s32 cellDmuxClose(CellDmuxHandle handle);
+-
+-/* The SDK's guest-ABI entry points (EAs). The PAMF demuxer core is not
+- * implemented, so after the SDK's argument checks these answer
+- * CELL_DMUX_ERROR_FATAL and write nothing (D57 in the GT6 port). */
++/* Guest layouts (big-endian), as the SDK defines them:
++ *   CellDmuxType        { s32 streamType; s32 reserved[2]; }      (PAMF = 1)
++ *   CellDmuxCb/EsCb     { u32 cbFunc (OPD); u32 cbArg; }
++ *   CellDmuxMsg/EsMsg   { s32 msgType; pad; u64 supplementalInfo; } (0x10)
++ *   CellDmuxAttr        { u32 memSize; u32 demuxerVerUpper; u32 demuxerVerLower; }
++ *   CellDmuxEsAttr      { u32 memSize; }
++ *   CellDmuxEsResource  { u32 memAddr; u32 memSize; }
++ *   CellCodecEsFilterId { u32 filterIdMajor; u32 filterIdMinor;
++ *                         u32 supplementalInfo1; u32 supplementalInfo2; }
++ *   CellDmuxAuInfo(Ex)  { u32 auAddr; u32 auSize; u32 auMaxSize; b8 isRap;
++ *                         u64 userData (+0x10); u32 pts[2] (+0x18);
++ *                         u32 dts[2] (+0x20); }                    (0x28) */
++
++/* Demuxer lifecycle. Without PS3_DMUX_PAMF=1 the open calls answer
++ * CELL_DMUX_ERROR_FATAL after the SDK's argument checks (D57, D104). */
+ s32 cellDmuxQueryAttr(u32 demuxerType, u32 demuxerAttr);
+ s32 cellDmuxQueryAttr2(u32 demuxerType2, u32 demuxerAttr);
++s32 cellDmuxOpen(u32 demuxerType, u32 demuxerResource, u32 demuxerCb, u32 demuxerHandle);
+ s32 cellDmuxOpenEx(u32 demuxerType, u32 demuxerResourceEx, u32 demuxerCb, u32 demuxerHandle);
+ s32 cellDmuxOpen2(u32 demuxerType2, u32 demuxerResource2, u32 demuxerCb, u32 demuxerHandle);
+-
+-/* ES management */
+-s32 cellDmuxEnableEs(CellDmuxHandle handle, const CellDmuxEsFilterId* esFilterId,
+-                      const CellDmuxEsResource* esRes,
+-                      CellDmuxCbEsMsg esCbFunc, void* esCbArg,
+-                      CellDmuxEsHandle* esHandle);
+-s32 cellDmuxDisableEs(CellDmuxEsHandle esHandle);
++s32 cellDmuxClose(u32 demuxerHandle);
+ 
+ /* Data feeding */
+-s32 cellDmuxSetStream(CellDmuxHandle handle, u32 streamAddr, u32 streamSize,
+-                       b8 discontinuity, u64 userData);
+-s32 cellDmuxResetStream(CellDmuxHandle handle);
+-s32 cellDmuxResetStreamAndWaitDone(CellDmuxHandle handle);
++s32 cellDmuxSetStream(u32 demuxerHandle, u32 streamAddress, u32 streamSize,
++                      u32 discontinuity, u64 userData);
++s32 cellDmuxResetStream(u32 demuxerHandle);
++s32 cellDmuxResetStreamAndWaitDone(u32 demuxerHandle);
++
++/* ES management */
++s32 cellDmuxQueryEsAttr(u32 demuxerType, u32 esFilterId, u32 esSpecificInfo, u32 esAttr);
++s32 cellDmuxQueryEsAttr2(u32 demuxerType2, u32 esFilterId, u32 esSpecificInfo, u32 esAttr);
++s32 cellDmuxEnableEs(u32 demuxerHandle, u32 esFilterId, u32 esResourceInfo,
++                     u32 esCb, u32 esSpecificInfo, u32 esHandle);
++s32 cellDmuxDisableEs(u32 esHandle);
++s32 cellDmuxResetEs(u32 esHandle);
+ 
+ /* AU retrieval */
+-s32 cellDmuxGetAu(CellDmuxEsHandle esHandle, CellDmuxAuInfo** auInfo, u32* auInfoNum);
+-s32 cellDmuxPeekAu(CellDmuxEsHandle esHandle, CellDmuxAuInfo** auInfo, u32* auInfoNum);
+-s32 cellDmuxReleaseAu(CellDmuxEsHandle esHandle);
+-s32 cellDmuxFlushEs(CellDmuxEsHandle esHandle);
++s32 cellDmuxGetAu(u32 esHandle, u32 auInfo, u32 auSpecificInfo);
++s32 cellDmuxPeekAu(u32 esHandle, u32 auInfo, u32 auSpecificInfo);
++s32 cellDmuxGetAuEx(u32 esHandle, u32 auInfoEx, u32 auSpecificInfo);
++s32 cellDmuxPeekAuEx(u32 esHandle, u32 auInfoEx, u32 auSpecificInfo);
++s32 cellDmuxReleaseAu(u32 esHandle);
++s32 cellDmuxFlushEs(u32 esHandle);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/libs/codec/cellPamf.c b/libs/codec/cellPamf.c
+index b9a2e6b..c9d4d5a 100644
+--- a/libs/codec/cellPamf.c
++++ b/libs/codec/cellPamf.c
+@@ -12,41 +12,27 @@
+ #include <string.h>
+ 
+ /* ---------------------------------------------------------------------------
+- * PAMF file header layout (big-endian on disc)
++ * PAMF file header layout (big-endian), as libpamf reads it (patches 0071,
++ * 0072; RPCS3's cellPamf.h is the reference, no code taken):
+  *
+- * Offset  Size  Description
+- * 0x00    4     Magic "PAMF"
+- * 0x04    4     Version (typically 0x00040100)
+- * 0x08    4     Data offset (header size / start of mux data)
+- * 0x0C    4     Data size
+- * 0x10    4     Stream descriptor table offset
+- * 0x14    2     Number of streams
+- * 0x18    4     Presentation start time (90kHz ticks)
+- * 0x1C    4     Presentation end time (90kHz ticks)
+- * 0x20    4     Mux rate (bytes/sec)
+- * 0x24    4     EP table offset
+- * 0x28    4     EP count
+- *
+- * We access these via raw byte offsets rather than a packed struct to
+- * avoid alignment/padding issues across compilers.
++ * 0x00  "PAMF"            0x04  version "0040" or "0041"
++ * 0x08  header size, 0x0C data size (both in 2048-byte units)
++ * 0x10  marks offset/size (0x14), 0x18 unknown block offset/size (0x1C)
++ * 0x50  the sequence info: its size, start PTS {u16 high, u32 low} at
++ *       0x56/0x58, end PTS at 0x5C/0x5E, mux rate bound (50-byte units) 0x62
++ * 0x70  its one grouping period; 0x82 its one group (stream count at 0x87)
++ * 0x88  48-byte stream headers (see pamf_type_channel), whose EP tables are
++ *       12-byte entries at the header's EP offset (see pamf_ep_unpack).
+  * -----------------------------------------------------------------------*/
+ 
+ #define PAMF_OFF_MAGIC            0x00
+ #define PAMF_OFF_VERSION          0x04
+ #define PAMF_OFF_DATA_OFFSET      0x08
+ #define PAMF_OFF_DATA_SIZE        0x0C
+-#define PAMF_OFF_STREAM_TABLE     0x10
+-#define PAMF_OFF_NUM_STREAMS      0x14
+-#define PAMF_OFF_PRESENT_START    0x18
+-#define PAMF_OFF_PRESENT_END      0x1C
+-#define PAMF_OFF_MUX_RATE         0x20
+-#define PAMF_OFF_EP_OFFSET        0x24
+-#define PAMF_OFF_EP_COUNT         0x28
+-
+-/* Minimum valid header size (enough to read all fields above) */
++
++/* Minimum valid header size */
+ #define PAMF_MIN_HEADER_SIZE      0x2C
+ 
+-/* Stream descriptor size (fixed 24 bytes per descriptor) */
+ /* The stream table on the real layout (patch 0071; offsets as libpamf reads
+  * them, RPCS3's cellPamf.h as the reference): the sequence info at 0x50, its one
+  * grouping period at 0x70, its one group at 0x82 (stream count at 0x87), and
+@@ -58,14 +44,6 @@
+ #define PAMF_OFF_STREAM_HEADERS   0x88
+ #define PAMF_STREAM_DESC_SIZE     48
+ 
+-/* Raw stream type values in the PAMF file (different from SDK constants!) */
+-#define PAMF_RAW_TYPE_AVC         1
+-#define PAMF_RAW_TYPE_M2V         2
+-#define PAMF_RAW_TYPE_ATRAC3PLUS  3
+-#define PAMF_RAW_TYPE_AC3         4
+-#define PAMF_RAW_TYPE_LPCM        5
+-#define PAMF_RAW_TYPE_USERDATA    6
+-
+ /* ---------------------------------------------------------------------------
+  * Endian helpers (PAMF is big-endian)
+  * -----------------------------------------------------------------------*/
+@@ -103,6 +81,8 @@ static s32 raw_type_to_sdk(u8 codingType)
+     }
+ }
+ 
++static s32 pamf_type_channel(const u8* h, u8* type, u8* ch);
++
+ /* libpamf's VIDEO (20) and AUDIO (21) count every stream of that kind. */
+ static int pamf_same_type(s32 sdkType, u8 asked)
+ {
+@@ -128,7 +108,16 @@ static int pamf_same_type(s32 sdkType, u8 asked)
+  * that wants a hash; nothing has needed even two.
+  * -----------------------------------------------------------------------*/
+ #define PAMF_MAX_READERS 8
+-static struct { u32 ea; int in_use; CellPamfReader r; } s_readers[PAMF_MAX_READERS];
++static struct { u32 ea; int in_use; CellPamfReader r; u32 attribute; u32 pamfEa; } s_readers[PAMF_MAX_READERS];
++
++/* The guest EA of the file and the reader's attribute, kept beside the
++ * host-layout reader (patch 0072: the EP iterators hand out guest pointers). */
++static int pamf_slot(CellPamfReader* host)
++{
++    for (int i = 0; i < PAMF_MAX_READERS; i++)
++        if (s_readers[i].in_use && &s_readers[i].r == host) return i;
++    return -1;
++}
+ 
+ static CellPamfReader* pamf_host(CellPamfReader* guest_ea)
+ {
+@@ -155,8 +144,8 @@ static CellPamfReader* pamf_host(CellPamfReader* guest_ea)
+ s32 cellPamfReaderInitialize(CellPamfReader* reader, void* pamfAddr,
+                               u32 pamfSize, u32 attribute)
+ {
++    const u32 pamfEa = (u32)(uintptr_t)pamfAddr;
+     reader = pamf_host(reader);
+-    (void)attribute;
+ 
+     printf("[cellPamf] ReaderInitialize(addr=%p, size=%u)\n", pamfAddr, pamfSize);
+ 
+@@ -185,6 +174,8 @@ s32 cellPamfReaderInitialize(CellPamfReader* reader, void* pamfAddr,
+         reader->numStreams = 0;
+     reader->currentStream = 0;
+     reader->currentEP = 0;
++    { const int k = pamf_slot(reader);
++      if (k >= 0) { s_readers[k].attribute = attribute; s_readers[k].pamfEa = pamfEa; } }
+ 
+     u32 muxRate = be32(base + PAMF_SEQ_MUX_RATE);
+ 
+@@ -192,14 +183,14 @@ s32 cellPamfReaderInitialize(CellPamfReader* reader, void* pamfAddr,
+            be32(base + PAMF_OFF_VERSION),
+            reader->numStreams, reader->dataOffset, reader->dataSize, muxRate);
+ 
+-    /* Log each stream descriptor */
++    /* Log each stream: coding type, ids, the SDK type and channel (review M-2:
++     * the channel came from the wrong byte). */
+     for (u32 i = 0; i < reader->numStreams; i++) {
+         const u8* desc = base + reader->streamTableOffset + i * PAMF_STREAM_DESC_SIZE;
+-        u8 rawType = desc[0];
+-        u8 channel = desc[1];
+-        s32 sdkType = raw_type_to_sdk(rawType);
+-        printf("[cellPamf]   stream[%u]: rawType=%u (sdk=%d) channel=%u\n",
+-               i, rawType, sdkType, channel);
++        u8 type = 0xFF, ch = 0xFF;
++        pamf_type_channel(desc, &type, &ch);
++        printf("[cellPamf]   stream[%u]: coding 0x%02X id 0x%02X/0x%02X -> type %d channel %u, %u EPs\n",
++               i, desc[0], desc[4], desc[5], type == 0xFF ? -1 : type, ch, be32(desc + 12));
+     }
+ 
+     return CELL_OK;
+@@ -285,18 +276,21 @@ s32 cellPamfReaderGetNumberOfSpecificStreams(CellPamfReader* reader, u8 streamTy
+     return count;
+ }
+ 
+-s32 cellPamfReaderSetStreamWithType(CellPamfReader* reader, u8 streamType, u32 streamIndex)
++/* cellPamfReaderSetStreamWithTypeAndIndex(reader, type, index) (patch 0072):
++ * the index-th stream of that type (VIDEO and AUDIO count every stream of
++ * their kind); answers the stream's overall index, as libpamf. */
++s32 cellPamfReaderSetStreamWithTypeAndIndex(CellPamfReader* reader, u8 streamType, u8 streamIndex)
+ {
+     reader = pamf_host(reader);
+-    if (!reader)
++    if (!reader || streamIndex >= reader->numStreams)
+         return (s32)CELL_PAMF_ERROR_INVALID_ARG;
+ 
+     u32 found = 0;
+     for (u32 i = 0; i < reader->numStreams; i++) {
+-        if (get_stream_sdk_type(reader, i) == (s32)streamType) {
++        if (pamf_same_type(get_stream_sdk_type(reader, i), streamType)) {
+             if (found == streamIndex) {
+                 reader->currentStream = (u8)i;
+-                return CELL_OK;
++                return (s32)i;
+             }
+             found++;
+         }
+@@ -304,12 +298,31 @@ s32 cellPamfReaderSetStreamWithType(CellPamfReader* reader, u8 streamType, u32 s
+     return (s32)CELL_PAMF_ERROR_STREAM_NOT_FOUND;
+ }
+ 
+-s32 cellPamfReaderSetStreamWithTypeAndChannel(CellPamfReader* reader, u8 streamType, u32 channel)
++/* Not an SDK name; kept as the type-and-index call for older callers. */
++s32 cellPamfReaderSetStreamWithType(CellPamfReader* reader, u8 streamType, u32 streamIndex)
++{
++    s32 rc = cellPamfReaderSetStreamWithTypeAndIndex(reader, streamType, (u8)streamIndex);
++    return rc >= 0 ? CELL_OK : rc;
++}
++
++/* cellPamfReaderSetStreamWithTypeAndChannel(reader, type, ch) (patch 0072,
++ * review M-2: it treated the channel as an index): the stream whose SDK type
++ * and channel match; answers its index. libpamf's own version has quirks
++ * RPCS3 documents (it is "broken on LLE"); they are not reproduced. */
++s32 cellPamfReaderSetStreamWithTypeAndChannel(CellPamfReader* reader, u8 streamType, u8 channel)
+ {
+-    /* Forward the GUEST pointer untouched: cellPamfReaderSetStreamWithType
+-     * resolves it itself, and pamf_host keys on the guest EA -- handing it an
+-     * already-resolved host pointer would key a second, empty slot. */
+-    return cellPamfReaderSetStreamWithType(reader, streamType, channel);
++    reader = pamf_host(reader);
++    if (!reader)
++        return (s32)CELL_PAMF_ERROR_INVALID_ARG;
++    for (u32 i = 0; i < reader->numStreams; i++) {
++        u8 t, c;
++        if (pamf_type_channel(get_stream_desc_raw(reader, i), &t, &c) == CELL_OK &&
++            t == streamType && c == channel) {
++            reader->currentStream = (u8)i;
++            return (s32)i;
++        }
++    }
++    return (s32)CELL_PAMF_ERROR_STREAM_NOT_FOUND;
+ }
+ 
+ s32 cellPamfReaderSetStreamWithIndex(CellPamfReader* reader, u32 streamIndex)
+@@ -370,8 +383,8 @@ s32 cellPamfReaderGetStreamInfo(CellPamfReader* reader, void* info, u32 infoSize
+         vm_write8(ea + 0x05, d[3]);                    /* aspectRatioIdc */
+         vm_write16(ea + 0x06, d[3] == 0xFF ? be16(d + 4) : 0);   /* sarWidth */
+         vm_write16(ea + 0x08, d[3] == 0xFF ? be16(d + 6) : 0);   /* sarHeight */
+-        vm_write16(ea + 0x0A, (u16)(d[9] * 16));       /* horizontalSize */
+-        vm_write16(ea + 0x0C, (u16)(d[11] * 16));      /* verticalSize */
++        vm_write16(ea + 0x0A, (u16)(be16(d + 8) * 16));  /* horizontalSize (review M-2: both bytes) */
++        vm_write16(ea + 0x0C, (u16)(be16(d + 10) * 16)); /* verticalSize */
+         vm_write16(ea + 0x0E, be16(d + 12));           /* frameCrop left, right, top, bottom */
+         vm_write16(ea + 0x10, be16(d + 14));
+         vm_write16(ea + 0x12, be16(d + 16));
+@@ -386,7 +399,7 @@ s32 cellPamfReaderGetStreamInfo(CellPamfReader* reader, void* info, u32 infoSize
+         vm_write8(ea + 0x1D, (d[24] >> 4) & 3);        /* minNumSlicePerPictureIdc */
+         vm_write8(ea + 0x1E, d[24] & 3);               /* nfwIdc */
+         vm_write8(ea + 0x1F, d[25]);                   /* maxMeanBitrate */
+-        printf("[cellPamf] AVC info: profile %u level %u %ux%u\n", d[0], d[1], d[9] * 16u, d[11] * 16u);
++        printf("[cellPamf] AVC info: profile %u level %u %ux%u\n", d[0], d[1], be16(d + 8) * 16u, be16(d + 10) * 16u);
+         return CELL_OK;
+     }
+     case CELL_PAMF_STREAM_TYPE_ATRAC3PLUS:
+@@ -452,54 +465,146 @@ s32 cellPamfReaderGetStreamIndex(CellPamfReader* reader)
+     return reader->currentStream;
+ }
+ 
+-s32 cellPamfStreamTypeToEsFilterId(u8 streamType, u8 streamIndex,
+-                                     void* esFilterId)
++/* cellPamfStreamTypeToEsFilterId(type, ch, CellCodecEsFilterId*) (patch 0072:
++ * it wrote two bytes through the guest EA as a host pointer): the four
++ * big-endian words for that type's stream ids. */
++s32 cellPamfStreamTypeToEsFilterId(u8 streamType, u8 ch, void* esFilterId)
+ {
+-    (void)streamType; (void)streamIndex;
+-    if (!esFilterId)
++    const u32 ea = (u32)(uintptr_t)esFilterId;
++    if (!ea || ch > 0x0F)
+         return (s32)CELL_PAMF_ERROR_INVALID_ARG;
+-
+-    /* Set filter ID bytes (type + index) */
+-    u8* id = (u8*)esFilterId;
+-    id[0] = streamType;
+-    id[1] = streamIndex;
++    u32 major, minor = 0, avc = 0;
++    switch (streamType) {
++    case CELL_PAMF_STREAM_TYPE_AVC:        major = 0xE0u | ch; avc = 1; break;
++    case CELL_PAMF_STREAM_TYPE_M2V:        major = 0xE0u | ch; break;
++    case CELL_PAMF_STREAM_TYPE_ATRAC3PLUS: major = 0xBD; minor = ch; break;
++    case CELL_PAMF_STREAM_TYPE_PAMF_LPCM:  major = 0xBD; minor = 0x40u | ch; break;
++    case CELL_PAMF_STREAM_TYPE_AC3:        major = 0xBD; minor = 0x30u | ch; break;
++    case CELL_PAMF_STREAM_TYPE_USER_DATA:  major = 0xBD; minor = 0x20u | ch; break;
++    default: return (s32)CELL_PAMF_ERROR_INVALID_ARG;
++    }
++    vm_write32(ea + 0, major);
++    vm_write32(ea + 4, minor);
++    vm_write32(ea + 8, avc);
++    vm_write32(ea + 12, 0);
+     return CELL_OK;
+ }
+ 
+ /* ---------------------------------------------------------------------------
+- * Entry point navigation
++ * Entry points (patch 0072, review M-2: these read the invented layout's
++ * header words 0x24/0x28). Each stream header holds its EP table's offset
++ * (from the start of the file, +8) and entry count (+12); an entry is 12
++ * bytes: u16 {2 bits indexN - 1, 1 unused, 13 bits nThRefPictureOffset in
++ * 2048-byte units, minus one}, u16 PTS high, u32 PTS low, u32 rpnOffset in
++ * 2048-byte units. CellPamfEp (0x18): indexN, nThRefPictureOffset, pts {upper,
++ * lower}, u64 rpnOffset. CellPamfEpIterator (0x10): b8 isPamf, u32 index,
++ * u32 num, u32 pCur (guest pointer to the entry).
+  * -----------------------------------------------------------------------*/
++static void pamf_ep_unpack(u32 entry, u32 ep)
++{
++    const u32 v0 = vm_read16(entry);
++    vm_write32(ep + 0x00, (v0 >> 14) + 1u);
++    vm_write32(ep + 0x04, (v0 & 0x1FFFu) * 0x800u + 0x800u);
++    vm_write32(ep + 0x08, vm_read16(entry + 2));
++    vm_write32(ep + 0x0C, vm_read32(entry + 4));
++    vm_write64(ep + 0x10, (u64)vm_read32(entry + 8) * 0x800u);
++}
+ 
+-s32 cellPamfReaderGetNumberOfEp(CellPamfReader* reader, s32* numEp)
++/* The current stream's EP table: count and the guest EA of entry 0. */
++static u32 pamf_eps(CellPamfReader* reader, u32* table, u32* attribute)
++{
++    const u8* h = get_stream_desc_raw(reader, reader->currentStream);
++    const int k = pamf_slot(reader);
++    if (!h || k < 0) { *table = 0; *attribute = 0; return 0; }
++    *table = s_readers[k].pamfEa + be32(h + 8);
++    *attribute = s_readers[k].attribute;
++    return be32(h + 12);
++}
++
++/* cellPamfReaderGetNumberOfEp(reader): the count itself (u32), as libpamf;
++ * this took an out-pointer. */
++u32 cellPamfReaderGetNumberOfEp(CellPamfReader* reader)
+ {
+     reader = pamf_host(reader);
+-    if (!reader || !numEp)
+-        return (s32)CELL_PAMF_ERROR_INVALID_ARG;
++    if (!reader)
++        return 0;
++    u32 table, attr;
++    return pamf_eps(reader, &table, &attr);
++}
+ 
+-    const u8* base = (const u8*)reader->pamfAddr;
+-    vm_write32((u32)(uintptr_t)numEp, be32(base + PAMF_OFF_EP_COUNT));
++s32 cellPamfReaderGetEpIteratorWithIndex(CellPamfReader* reader, u32 epIndex, void* pIt)
++{
++    reader = pamf_host(reader);
++    const u32 it = (u32)(uintptr_t)pIt;
++    if (!reader || !it)
++        return (s32)CELL_PAMF_ERROR_INVALID_ARG;
++    u32 table, attr;
++    const u32 num = pamf_eps(reader, &table, &attr);
++    if (epIndex >= num)
++        return (s32)CELL_PAMF_ERROR_INVALID_ARG;
++    if (attr & CELL_PAMF_ATTRIBUTE_MINIMUM_HEADER)
++        return (s32)CELL_PAMF_ERROR_NOT_AVAILABLE;
++    vm_write32(it + 0x0, 0x01000000u);                 /* isPamf */
++    vm_write32(it + 0x4, epIndex);
++    vm_write32(it + 0x8, num);
++    vm_write32(it + 0xC, table + epIndex * 12u);
+     return CELL_OK;
+ }
+ 
+-s32 cellPamfReaderGetEp(CellPamfReader* reader, u32 epIndex, CellPamfEp* ep)
++/* The last EP at or before the time stamp ({upper, lower}); entry 0 if none. */
++s32 cellPamfReaderGetEpIteratorWithTimeStamp(CellPamfReader* reader, void* pTimeStamp, void* pIt)
+ {
+     reader = pamf_host(reader);
+-    if (!reader || !ep)
++    const u32 ts = (u32)(uintptr_t)pTimeStamp, it = (u32)(uintptr_t)pIt;
++    if (!reader || !ts || !it)
+         return (s32)CELL_PAMF_ERROR_INVALID_ARG;
+-
+-    const u8* base = (const u8*)reader->pamfAddr;
+-    u32 epCount = be32(base + PAMF_OFF_EP_COUNT);
+-    if (epIndex >= epCount)
++    u32 table, attr;
++    const u32 num = pamf_eps(reader, &table, &attr);
++    if (attr & CELL_PAMF_ATTRIBUTE_MINIMUM_HEADER)
++        return (s32)CELL_PAMF_ERROR_NOT_AVAILABLE;
++    vm_write32(it + 0x0, 0x01000000u);
++    vm_write32(it + 0x8, num);
++    if (!num)
+         return (s32)CELL_PAMF_ERROR_EP_NOT_FOUND;
++    const u64 want = vm_read64(ts);
++    u32 i = num - 1;
++    for (; i >= 1; i--) {
++        const u32 e = table + i * 12u;
++        if ((((u64)vm_read16(e + 2) << 32) | vm_read32(e + 4)) <= want) break;
++    }
++    vm_write32(it + 0x4, i);
++    vm_write32(it + 0xC, table + i * 12u);
++    printf("[cellPamf] EP iterator at time %llu: entry %u of %u\n", (unsigned long long)want, i, num);
++    return CELL_OK;
++}
+ 
+-    /* EP table entries are at epOffset, each 8 bytes (pts + offset) */
+-    u32 epTableOff = be32(base + PAMF_OFF_EP_OFFSET);
+-    const u8* epData = base + epTableOff + epIndex * 8;
+-    vm_write32((u32)(uintptr_t)ep + 0, be32(epData));
+-    vm_write32((u32)(uintptr_t)ep + 4, be32(epData + 4));
++s32 cellPamfEpIteratorGetEp(void* pIt, void* pEp)
++{
++    const u32 it = (u32)(uintptr_t)pIt, ep = (u32)(uintptr_t)pEp;
++    if (!it || !ep)
++        return (s32)CELL_PAMF_ERROR_INVALID_ARG;
++    pamf_ep_unpack(vm_read32(it + 0xC), ep);
+     return CELL_OK;
+ }
+ 
++/* Moves by steps, clamped to the table; answers the steps taken. */
++s32 cellPamfEpIteratorMove(void* pIt, s32 steps, void* pEp)
++{
++    const u32 it = (u32)(uintptr_t)pIt, ep = (u32)(uintptr_t)pEp;
++    if (!it)
++        return (s32)CELL_PAMF_ERROR_INVALID_ARG;
++    const u32 index = vm_read32(it + 0x4), num = vm_read32(it + 0x8);
++    s64 ni = (s64)index + steps;
++    if (ni < 0) ni = 0;
++    if (num && ni >= (s64)num) ni = (s64)num - 1;
++    const s32 taken = (s32)(ni - (s64)index);
++    vm_write32(it + 0x4, (u32)ni);
++    vm_write32(it + 0xC, vm_read32(it + 0xC) + (u32)(taken * 12));
++    if (ep)
++        pamf_ep_unpack(vm_read32(it + 0xC), ep);
++    return taken;
++}
++
+ /* ---------------------------------------------------------------------------
+  * Header-only calls, on the PAMF file's real layout (big-endian):
+  *   0x00 "PAMF"   0x04 version "0040" or "0041"
+diff --git a/libs/codec/cellPamf.h b/libs/codec/cellPamf.h
+index 59ee0c7..05af319 100644
+--- a/libs/codec/cellPamf.h
++++ b/libs/codec/cellPamf.h
+@@ -106,11 +106,6 @@ typedef struct CellPamfAc3Info {
+     u8  numberOfChannels;
+ } CellPamfAc3Info;
+ 
+-typedef struct CellPamfEp {
+-    u32 pts;              /* presentation timestamp (90kHz) */
+-    u32 rpnOffset;        /* byte offset from data start */
+-} CellPamfEp;
+-
+ typedef struct CellPamfStreamInfo {
+     u8  streamType;
+     u8  streamIndex;
+@@ -133,7 +128,8 @@ u32 cellPamfReaderGetMuxRateBound(CellPamfReader* reader);
+ s32 cellPamfReaderGetNumberOfStreams(CellPamfReader* reader);
+ s32 cellPamfReaderGetNumberOfSpecificStreams(CellPamfReader* reader, u8 streamType);
+ s32 cellPamfReaderSetStreamWithType(CellPamfReader* reader, u8 streamType, u32 streamIndex);
+-s32 cellPamfReaderSetStreamWithTypeAndChannel(CellPamfReader* reader, u8 streamType, u32 channel);
++s32 cellPamfReaderSetStreamWithTypeAndChannel(CellPamfReader* reader, u8 streamType, u8 channel);
++s32 cellPamfReaderSetStreamWithTypeAndIndex(CellPamfReader* reader, u8 streamType, u8 streamIndex);
+ s32 cellPamfReaderSetStreamWithIndex(CellPamfReader* reader, u32 streamIndex);
+ s32 cellPamfReaderGetStreamInfo(CellPamfReader* reader, void* info, u32 infoSize);
+ s32 cellPamfReaderGetStreamIndex(CellPamfReader* reader);
+@@ -141,18 +137,20 @@ s32 cellPamfReaderGetStreamTypeAndChannel(CellPamfReader* reader, u8* pType, u8*
+ s32 cellPamfReaderGetEsFilterId(CellPamfReader* reader, void* pEsFilterId);
+ 
+ /* Stream type queries */
+-s32 cellPamfStreamTypeToEsFilterId(u8 streamType, u8 streamIndex,
+-                                     void* esFilterId);
++s32 cellPamfStreamTypeToEsFilterId(u8 streamType, u8 ch, void* esFilterId);
+ 
+-/* Entry point navigation */
+-s32 cellPamfReaderGetNumberOfEp(CellPamfReader* reader, s32* numEp);
++/* Entry points, on the real layout (guest EAs for the iterator and EP). */
++u32 cellPamfReaderGetNumberOfEp(CellPamfReader* reader);
++s32 cellPamfReaderGetEpIteratorWithIndex(CellPamfReader* reader, u32 epIndex, void* pIt);
++s32 cellPamfReaderGetEpIteratorWithTimeStamp(CellPamfReader* reader, void* pTimeStamp, void* pIt);
++s32 cellPamfEpIteratorGetEp(void* pIt, void* pEp);
++s32 cellPamfEpIteratorMove(void* pIt, s32 steps, void* pEp);
+ 
+ /* Header-only calls, on the file's real layout (guest EAs; u64 out-values). */
+ s32 cellPamfGetHeaderSize(u32 pAddr, u64 fileSize, u32 pSize);
+ s32 cellPamfGetHeaderSize2(u32 pAddr, u64 fileSize, u32 attribute, u32 pSize);
+ s32 cellPamfGetStreamOffsetAndSize(u32 pAddr, u64 fileSize, u32 pOffset, u32 pSize);
+ s32 cellPamfVerify(u32 pAddr, u64 fileSize);
+-s32 cellPamfReaderGetEp(CellPamfReader* reader, u32 epIndex, CellPamfEp* ep);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/libs/codec/cellAdec.c b/libs/codec/cellAdec.c
+index 9bacce2..d32bab8 100644
+--- a/libs/codec/cellAdec.c
++++ b/libs/codec/cellAdec.c
+@@ -53,11 +53,19 @@
+ #define ADEC_SCRATCH_BASE   (VM_HLE_INJECT_BASE + 0x40000u)
+ #define ADEC_SCRATCH_STRIDE 0x4000u
+ #define ADEC_ITEM_EA(h)     (ADEC_SCRATCH_BASE + (u32)(h) * ADEC_SCRATCH_STRIDE)
+-#define ADEC_PCM_EA(h)      (ADEC_ITEM_EA(h) + 0x100u)
++/* The PCM buffer (silence) each item points at: 64 KB per handle from
++ * +0x100000, room for one ATRAC3plus frame of 8 channels (patch 0072; it was
++ * 8 KB at +0x100, one 1024-sample stereo frame). */
++#define ADEC_PCM_EA(h)      (VM_HLE_INJECT_BASE + 0x100000u + (u32)(h) * 0x10000u)
+ /* The codec info block the PcmItem's bsiInfo points to, in the gap between
+  * the 0x30-byte item and the PCM buffer. */
+ #define ADEC_BSI_EA(h)      (ADEC_ITEM_EA(h) + 0x40u)
+ #define ADEC_BSI_BYTES      0x40u
++/* One PcmItem per queued output (patch 0072): libadec queues every PCMOUT's
++ * item and PCM until GetPcmItem/GetPcm take them in order (RPCS3's model);
++ * a single slot lost all but the last output of several AUs decoded in a row. */
++#define ADEC_PCMQ           16u
++#define ADEC_QITEM_EA(h, k) (ADEC_ITEM_EA(h) + 0x2400u + (u32)(k) * 0x40u)
+ 
+ /* ---------------------------------------------------------------------------
+  * Internal state
+@@ -72,12 +80,25 @@ typedef struct {
+     int seqStarted;
+     u32 itemEa;         /* guest EA of the 0x30-byte CellAdecPcmItem */
+     u32 pcmEa;          /* guest EA of the PCM buffer it points at    */
+-    int hasPcm;
++    u32 pcmBytes;       /* one output: samples x channels x 4 (float) */
++    u32 ptsTicks;       /* one output in 90 kHz ticks, for AUs without a PTS */
++    u64 nextPts;        /* the PTS an AU without one gets */
++    u32 pcmCount;       /* outputs not yet taken by GetPcm */
++    u32 itemCount;      /* outputs not yet taken by GetPcmItem */
++    u32 qHead;          /* ring index of the oldest output */
++    u32 inflight;       /* decoded, PCMOUT not yet delivered */
+     u32 auCount;        /* total AUs decoded */
+ } AdecSlot;
+ 
+ static AdecSlot s_adec[MAX_ADEC];
+ 
++/* The handle the guest sees is the slot plus one, never 0 (patch 0072), as
++ * cellVdec's: lv2's handle is a pointer into the decoder's memory, so a title
++ * may take 0 for "no decoder". ADEC_SLOT_OF maps 0 and anything out of range
++ * to MAX_ADEC, which every entry point rejects with CELL_ADEC_ERROR_ARG. */
++#define ADEC_HANDLE_OF(slot) ((CellAdecHandle)((u32)(slot) + 1u))
++#define ADEC_SLOT_OF(h)      (((u32)(h) - 1u) < MAX_ADEC ? (u32)(h) - 1u : (u32)MAX_ADEC)
++
+ /* Fire one guest callback.
+  *
+  * The guest's cbFunc is a guest EA naming an OPD, so it goes through the
+@@ -103,10 +124,60 @@ static void adec_notify(CellAdecHandle handle, u32 msg_type, s32 msg_data)
+                  handle, msg_type, (unsigned)msg_data, a->cbFunc, a->cbArg,
+                  g_ps3_guest_caller ? 1 : 0); }
+     if (!a->cbFunc || !g_ps3_guest_caller) return;
+-    g_ps3_guest_caller(a->cbFunc, (u64)handle, (u64)msg_type,
++    g_ps3_guest_caller(a->cbFunc, (u64)ADEC_HANDLE_OF(handle), (u64)msg_type,
+                        (u64)(s64)msg_data, (u64)a->cbArg, 0, 0, 0, 0);
+ }
+ 
++/* The messages go out on a decoder thread of their own, in order (patch
++ * 0072), as libadec sends them; see cellVdec.c for the deadlock a call on the
++ * DecodeAu caller's thread gave. One lock for the slot counters and the queue. */
++#include <pthread.h>
++typedef struct { u32 slot, type; s32 data; } AdecMsg;
++#define ADEC_MSGQ 256
++static AdecMsg s_amsg[ADEC_MSGQ];
++static u32 s_amsg_head, s_amsg_count;
++static pthread_mutex_t s_amx = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t s_acv = PTHREAD_COND_INITIALIZER;
++
++static void* adec_msg_thread(void* arg)
++{
++    (void)arg;
++#ifdef __APPLE__
++    pthread_setname_np("cellAdec messages");
++#endif
++    for (;;) {
++        pthread_mutex_lock(&s_amx);
++        while (!s_amsg_count) pthread_cond_wait(&s_acv, &s_amx);
++        const AdecMsg m = s_amsg[s_amsg_head];
++        s_amsg_head = (s_amsg_head + 1u) % ADEC_MSGQ;
++        s_amsg_count--;
++        if (m.type == CELL_ADEC_MSG_TYPE_PCMOUT && m.slot < MAX_ADEC && s_adec[m.slot].inflight) {
++            s_adec[m.slot].inflight--;
++            s_adec[m.slot].pcmCount++;
++            s_adec[m.slot].itemCount++;
++        }
++        pthread_cond_broadcast(&s_acv);
++        pthread_mutex_unlock(&s_amx);
++        adec_notify(m.slot, m.type, m.data);
++    }
++    return NULL;
++}
++
++/* Called with s_amx held. */
++static void adec_post_locked(u32 slot, u32 type, s32 data)
++{
++    static int started = 0;
++    if (!started) {
++        pthread_t t;
++        if (pthread_create(&t, NULL, adec_msg_thread, NULL) == 0) pthread_detach(t);
++        started = 1;
++    }
++    while (s_amsg_count == ADEC_MSGQ) pthread_cond_wait(&s_acv, &s_amx);
++    s_amsg[(s_amsg_head + s_amsg_count) % ADEC_MSGQ] = (AdecMsg){ slot, type, data };
++    s_amsg_count++;
++    pthread_cond_broadcast(&s_acv);
++}
++
+ /* ---------------------------------------------------------------------------
+  * API implementations
+  * -----------------------------------------------------------------------*/
+@@ -164,19 +235,47 @@ s32 cellAdecOpen(const CellAdecType* type, const CellAdecResource* res,
+              * once already. */
+             s_adec[i].itemEa = ADEC_ITEM_EA(i);
+             s_adec[i].pcmEa  = ADEC_PCM_EA(i);
+-            vm_write32(handle_ea, (u32)i);
++            /* ATRAC3plus decodes 2048 samples a frame at 48 kHz (RPCS3's
++             * model of libadec's ATRAC3plus core); the channel count comes
++             * from the codec type (ATRACX_2CH 13, _6CH 14, _8CH 15; plain
++             * ATRACX 3 is taken as stereo). Other codecs keep the old
++             * 1024-sample stereo frame. ponytail: silence until a decoder
++             * is wired in (D104 step 4). */
++            {
++                u32 samples = ADEC_PCM_SAMPLES, ch = 2;
++                if (codec_type == 3 || (codec_type >= 13 && codec_type <= 15)) {
++                    samples = 2048;
++                    ch = codec_type == 14 ? 6 : codec_type == 15 ? 8 : 2;
++                }
++                s_adec[i].pcmBytes = samples * ch * 4u;
++                s_adec[i].ptsTicks = samples * 90000u / 48000u;
++                for (u32 o = 0; o < s_adec[i].pcmBytes; o += 4) vm_write32(s_adec[i].pcmEa + o, 0);
++            }
++            vm_write32(handle_ea, (u32)ADEC_HANDLE_OF(i));
+             printf("[cellAdec] Open -> handle=%u item=0x%08X pcm=0x%08X\n",
+-                   i, s_adec[i].itemEa, s_adec[i].pcmEa);
++                   (u32)ADEC_HANDLE_OF(i), s_adec[i].itemEa, s_adec[i].pcmEa);
+             return CELL_OK;
+         }
+     }
+     return (s32)CELL_ADEC_ERROR_BUSY;
+ }
+ 
++/* cellAdecOpenEx(type, resourceEx, cb, handle): Open with SPURS resources
++ * (CellAdecResourceEx); the decoding here is host-side, so only the type,
++ * callback and handle matter (patch 0072: GT6's movie player opens its audio
++ * decoder with it, an unresolved import before). */
++s32 cellAdecOpenEx(const CellAdecType* type, const void* resEx,
++                   const CellAdecCb* cb, CellAdecHandle* handle)
++{
++    (void)resEx;
++    return cellAdecOpen(type, NULL, cb, handle);
++}
++
+ s32 cellAdecClose(CellAdecHandle handle)
+ {
+     printf("[cellAdec] Close(handle=%u)\n", handle);
+ 
++    handle = ADEC_SLOT_OF(handle);
+     if (handle >= MAX_ADEC || !s_adec[handle].in_use)
+         return (s32)CELL_ADEC_ERROR_ARG;
+ 
+@@ -189,6 +288,7 @@ s32 cellAdecStartSeq(CellAdecHandle handle, void* param)
+     (void)param;
+     printf("[cellAdec] StartSeq(handle=%u)\n", handle);
+ 
++    handle = ADEC_SLOT_OF(handle);
+     if (handle >= MAX_ADEC || !s_adec[handle].in_use)
+         return (s32)CELL_ADEC_ERROR_ARG;
+ 
+@@ -215,18 +315,22 @@ s32 cellAdecEndSeq(CellAdecHandle handle)
+                  g_active_ctx ? (unsigned long long)g_active_ctx->thread_id : 0ull); } }
+     printf("[cellAdec] EndSeq(handle=%u)\n", handle);
+ 
++    handle = ADEC_SLOT_OF(handle);
+     if (handle >= MAX_ADEC || !s_adec[handle].in_use)
+         return (s32)CELL_ADEC_ERROR_ARG;
+ 
+     s_adec[handle].seqStarted = 0;
+ 
+-    adec_notify(handle, CELL_ADEC_MSG_TYPE_SEQDONE, CELL_OK);
++    pthread_mutex_lock(&s_amx);
++    adec_post_locked(handle, CELL_ADEC_MSG_TYPE_SEQDONE, CELL_OK);   /* after the outputs */
++    pthread_mutex_unlock(&s_amx);
+ 
+     return CELL_OK;
+ }
+ 
+ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
+ {
++    handle = ADEC_SLOT_OF(handle);
+     if (handle >= MAX_ADEC || !s_adec[handle].in_use)
+         return (s32)CELL_ADEC_ERROR_ARG;
+     if (!auInfo)
+@@ -238,10 +342,13 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
+            handle, vm_read32(GUEST_EA(auInfo) + (u32)offsetof(CellAdecAuInfo, startAddr)),
+            vm_read32(GUEST_EA(auInfo) + (u32)offsetof(CellAdecAuInfo, size)));
+ 
+-    /* Step 1: report the AU consumed. msgData is the AU INFO ADDRESS, not a
+-     * status -- see RPCS3 Modules/cellAdec.cpp:1345. A decoder that tracks its
+-     * outstanding AUs by address gets a null back if this is CELL_OK. */
+-    adec_notify(handle, CELL_ADEC_MSG_TYPE_AUDONE, (s32)GUEST_EA(auInfo));
++    pthread_mutex_lock(&s_amx);
++    if (a->pcmCount + a->inflight >= ADEC_PCMQ) {
++        { static unsigned n = 0;
++          if (n++ < 4) printf("[cellAdec] DecodeAu: BUSY, %u outputs not taken (%u items)\n", a->pcmCount, a->itemCount); }
++        pthread_mutex_unlock(&s_amx);
++        return (s32)CELL_ADEC_ERROR_BUSY;              /* the title must take its PCM */
++    }
+ 
+     /* Step 2: Generate PCMOUT callback with dummy PCM info.
+      * Without FFmpeg, we produce silence. But games that check for
+@@ -249,13 +356,12 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
+     a->auCount++;
+     {
+         const u32 au = GUEST_EA(auInfo);
+-        const u32 it = a->itemEa;
+-        for (u32 o = 0; o < ADEC_PCM_BYTES; o += 4) vm_write32(a->pcmEa + o, 0);
++        const u32 it = ADEC_QITEM_EA(handle, (a->qHead + a->pcmCount + a->inflight) % ADEC_PCMQ);
+ 
+-        vm_write32(it + PCMITEM_PCM_HANDLE, (u32)handle);
++        vm_write32(it + PCMITEM_PCM_HANDLE, (u32)ADEC_HANDLE_OF(handle));
+         vm_write32(it + PCMITEM_STATUS,     0);              /* CELL_OK */
+         vm_write32(it + PCMITEM_START_ADDR, a->pcmEa);
+-        vm_write32(it + PCMITEM_SIZE,       ADEC_PCM_BYTES);
++        vm_write32(it + PCMITEM_SIZE,       a->pcmBytes);
+         /* bsiInfo must point at a codec info block, not be null. Resistance:
+          * Fall of Man sizes each AC3 block from bsiInfo+0x14; with a null
+          * pointer that read address 0x14 and came back 0, so its ring buffer
+@@ -264,7 +370,12 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
+          * rest of the block is zero until a title reads another field. */
+         const u32 bsi = ADEC_BSI_EA(handle);
+         for (u32 o = 0; o < ADEC_BSI_BYTES; o += 4) vm_write32(bsi + o, 0);
+-        vm_write32(bsi + 0x14, ADEC_PCM_BYTES);
++        vm_write32(bsi + 0x14, a->pcmBytes);
++        if (a->ptsTicks == 3840u) {      /* ATRAC3plus: CellAdecAtracXInfo {samplingFreq, channelConfigIndex, nbytes} */
++            vm_write32(bsi + 0, 48000);
++            vm_write32(bsi + 4, a->pcmBytes / (2048u * 4u));
++            vm_write32(bsi + 8, a->pcmBytes);
++        }
+         vm_write32(it + PCMITEM_BSI_INFO,   bsi);
+         /* Echo the AU back, which is what a real decoder does -- the guest
+          * matches returned PCM against the AU it submitted. */
+@@ -272,14 +383,23 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
+                    vm_read32(au + (u32)offsetof(CellAdecAuInfo, startAddr)));
+         vm_write32(it + PCMITEM_AU_SIZE,
+                    vm_read32(au + (u32)offsetof(CellAdecAuInfo, size)));
+-        vm_write32(it + PCMITEM_AU_PTS_HI,       vm_read32(au + 0x08));
+-        vm_write32(it + PCMITEM_AU_PTS_LO,       vm_read32(au + 0x0C));
++        /* An AU without a PTS (both words 0xFFFFFFFF) gets the previous
++         * output's plus one frame, as libadec corrects it (RPCS3's model). */
++        u64 pts = ((u64)vm_read32(au + 0x08) << 32) | vm_read32(au + 0x0C);
++        if (pts == ~0ull) pts = a->nextPts;
++        a->nextPts = pts + a->ptsTicks;
++        vm_write32(it + PCMITEM_AU_PTS_HI,       (u32)(pts >> 32));
++        vm_write32(it + PCMITEM_AU_PTS_LO,       (u32)pts);
+         vm_write32(it + PCMITEM_AU_USERDATA,     vm_read32(au + 0x10));
+         vm_write32(it + PCMITEM_AU_USERDATA + 4, vm_read32(au + 0x14));
+     }
+-    a->hasPcm = 1;
+-
+-    adec_notify(handle, CELL_ADEC_MSG_TYPE_PCMOUT, CELL_OK);
++    a->inflight++;
++    /* AUDONE (msgData is the AU INFO ADDRESS, not a status -- see RPCS3
++     * Modules/cellAdec.cpp:1345; a decoder that tracks its outstanding AUs by
++     * address gets a null back if this is CELL_OK), then PCMOUT. */
++    adec_post_locked(handle, CELL_ADEC_MSG_TYPE_AUDONE, (s32)GUEST_EA(auInfo));
++    adec_post_locked(handle, CELL_ADEC_MSG_TYPE_PCMOUT, CELL_OK);
++    pthread_mutex_unlock(&s_amx);
+ 
+     return CELL_OK;
+ }
+@@ -289,38 +409,55 @@ s32 cellAdecGetPcm(CellAdecHandle handle, void* outBuffer)
+     { static int _n = 0; if (PS3_LOG_FIRST(_n, 6))
+         printf("[cellAdec] GetPcm(handle=%u out=0x%08X)\n",
+                handle, GUEST_EA(outBuffer)); }
++    handle = ADEC_SLOT_OF(handle);
+     if (handle >= MAX_ADEC || !s_adec[handle].in_use)
+         return (s32)CELL_ADEC_ERROR_ARG;
+ 
+-    if (!s_adec[handle].hasPcm)
++    AdecSlot* a = &s_adec[handle];
++    pthread_mutex_lock(&s_amx);
++    if (!a->pcmCount) {
++        pthread_mutex_unlock(&s_amx);
+         return (s32)CELL_ADEC_ERROR_EMPTY;
++    }
++    /* GetPcm without GetPcmItem first takes the item too. */
++    if (a->itemCount == a->pcmCount)
++        a->itemCount--;
+ 
+     /* outBuffer is the GUEST's buffer. Leaving it untouched hands the title
+      * whatever happened to be there, which it then plays. */
+     { const u32 out = GUEST_EA(outBuffer);
+-      if (out) for (u32 o = 0; o < ADEC_PCM_BYTES; o += 4) vm_write32(out + o, 0); }
++      if (out) for (u32 o = 0; o < a->pcmBytes; o += 4) vm_write32(out + o, 0); }
+ 
+-    s_adec[handle].hasPcm = 0;
++    a->qHead = (a->qHead + 1u) % ADEC_PCMQ;
++    a->pcmCount--;
++    pthread_mutex_unlock(&s_amx);
+     return CELL_OK;
+ }
+ 
+ s32 cellAdecGetPcmItem(CellAdecHandle handle, const CellAdecPcmItem** pcmItem)
+ {
+     { static int _n = 0; if (PS3_LOG_FIRST(_n, 6))
+-        printf("[cellAdec] GetPcmItem(handle=%u out=0x%08X hasPcm=%d)\n",
+-               handle, GUEST_EA(pcmItem),
+-               handle < MAX_ADEC ? s_adec[handle].hasPcm : -1); }
++        printf("[cellAdec] GetPcmItem(handle=%u out=0x%08X)\n",
++               handle, GUEST_EA(pcmItem)); }
++    handle = ADEC_SLOT_OF(handle);
+     if (handle >= MAX_ADEC || !s_adec[handle].in_use)
+         return (s32)CELL_ADEC_ERROR_ARG;
+ 
+-    if (!s_adec[handle].hasPcm)
++    AdecSlot* a = &s_adec[handle];
++    pthread_mutex_lock(&s_amx);
++    if (!a->itemCount) {
++        pthread_mutex_unlock(&s_amx);
+         return (s32)CELL_ADEC_ERROR_EMPTY;
++    }
+ 
+     /* pcmItem is a GUEST CellAdecPcmItem**. Writing &host_struct here put a
+      * HOST address into guest memory; the guest dereferenced it and died on a
+      * wild address (rip 0x870D0E, fault 0xCFFDFFF0). Write the guest EA. */
+     if (pcmItem)
+-        vm_write32(GUEST_EA(pcmItem), s_adec[handle].itemEa);
++        vm_write32(GUEST_EA(pcmItem),
++                   ADEC_QITEM_EA(handle, (a->qHead + (a->pcmCount - a->itemCount)) % ADEC_PCMQ));
++    a->itemCount--;
++    pthread_mutex_unlock(&s_amx);
+ 
+     return CELL_OK;
+ }
+diff --git a/libs/codec/cellAdec.h b/libs/codec/cellAdec.h
+index 2282b24..145c7bf 100644
+--- a/libs/codec/cellAdec.h
++++ b/libs/codec/cellAdec.h
+@@ -123,6 +123,8 @@ typedef struct CellAdecCb {
+ s32 cellAdecQueryAttr(const CellAdecType* type, void* attr);
+ s32 cellAdecOpen(const CellAdecType* type, const CellAdecResource* res,
+                  const CellAdecCb* cb, CellAdecHandle* handle);
++s32 cellAdecOpenEx(const CellAdecType* type, const void* resEx,
++                   const CellAdecCb* cb, CellAdecHandle* handle);
+ s32 cellAdecClose(CellAdecHandle handle);
+ 
+ s32 cellAdecStartSeq(CellAdecHandle handle, void* param);
+diff --git a/libs/codec/cellVdec.c b/libs/codec/cellVdec.c
+index 7e222c9..60adbf2 100644
+--- a/libs/codec/cellVdec.c
++++ b/libs/codec/cellVdec.c
+@@ -64,8 +64,13 @@ typedef struct {
+     u32 cbFunc;         /* guest EA of the callback's OPD */
+     u32 cbArg;          /* guest EA handed back to it     */
+     int seqStarted;
+-    CellVdecPicItem lastPic;
+-    int hasPic;
++    /* Callback-only path: the pictures announced and not yet taken, oldest
++     * first (patch 0072: one slot lost every picture but the last when a
++     * title decoded several AUs before taking them). */
++    CellVdecPicItem phPics[VDEC_QUEUE];
++    u32 phHead, phCount;
++    u32 phInflight;     /* decoded, PICOUT not yet delivered */
++    u32 phTicks;        /* one picture, 90 kHz, from the stream's SPS (0 unknown) */
+     u32 auCount;        /* total AUs decoded */
+     u16 width;          /* configured resolution (0 = use default) */
+     u16 height;
+@@ -108,6 +113,149 @@ static void vdec_notify(u32 slot, u32 msg_type, s32 msg_data)
+                        (u64)(s64)msg_data, (u64)v->cbArg, 0, 0, 0, 0);
+ }
+ 
++/* Callback-only path: the messages go out on a decoder thread of their own,
++ * in order, as libvdec sends them from its own thread (patch 0072). Sent on
++ * the DecodeAu caller's thread, a title whose decoder callback takes a lock
++ * the caller holds deadlocked: GT6's demuxer callback calls DecodeAu with its
++ * movie player's lwmutex held, and the PICOUT handler takes that lwmutex. */
++#ifndef _WIN32
++typedef struct { u32 slot, type; s32 data; } VdecMsg;
++#define VDEC_MSGQ 256
++static VdecMsg s_vmsg[VDEC_MSGQ];
++static u32 s_vmsg_head, s_vmsg_count;
++static pthread_mutex_t s_vmsg_mx = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t s_vmsg_cv = PTHREAD_COND_INITIALIZER;
++
++static void* vdec_msg_thread(void* arg)
++{
++    (void)arg;
++#ifdef __APPLE__
++    pthread_setname_np("cellVdec messages");
++#endif
++    for (;;) {
++        pthread_mutex_lock(&s_vmsg_mx);
++        while (!s_vmsg_count) pthread_cond_wait(&s_vmsg_cv, &s_vmsg_mx);
++        const VdecMsg m = s_vmsg[s_vmsg_head];
++        s_vmsg_head = (s_vmsg_head + 1u) % VDEC_MSGQ;
++        s_vmsg_count--;
++        pthread_cond_broadcast(&s_vmsg_cv);
++        pthread_mutex_unlock(&s_vmsg_mx);
++        if (m.type == CELL_VDEC_MSG_TYPE_PICOUT) {
++            VDEC_LOCK();
++            VdecSlot* v = &s_vdec[m.slot];
++            if (v->phInflight) { v->phInflight--; v->phCount++; }
++            VDEC_UNLOCK();
++        }
++        vdec_notify(m.slot, m.type, m.data);
++    }
++    return NULL;
++}
++
++static void vdec_post(u32 slot, u32 type, s32 data)
++{
++    static int started = 0;
++    pthread_mutex_lock(&s_vmsg_mx);
++    if (!started) {
++        pthread_t t;
++        if (pthread_create(&t, NULL, vdec_msg_thread, NULL) == 0) pthread_detach(t);
++        started = 1;
++    }
++    while (s_vmsg_count == VDEC_MSGQ) pthread_cond_wait(&s_vmsg_cv, &s_vmsg_mx);
++    s_vmsg[(s_vmsg_head + s_vmsg_count) % VDEC_MSGQ] = (VdecMsg){ slot, type, data };
++    s_vmsg_count++;
++    pthread_cond_broadcast(&s_vmsg_cv);
++    pthread_mutex_unlock(&s_vmsg_mx);
++}
++#else
++static void vdec_post(u32 slot, u32 type, s32 data)
++{
++    if (type == CELL_VDEC_MSG_TYPE_PICOUT && s_vdec[slot].phInflight) {
++        s_vdec[slot].phInflight--; s_vdec[slot].phCount++;
++    }
++    vdec_notify(slot, type, data);
++}
++#endif
++
++/* The picture rate of an AVC stream, from its SPS's VUI timing (patch 0072):
++ * one frame in 90 kHz ticks, or 0 when the SPS carries none. The callback-only
++ * path stamps pictures that come without a PTS with it, as a decoder does.
++ * GT6's opening movie is 59.94 frames a second (PES PTS - DTS = 1502). */
++typedef struct { const u8* p; u32 n, bit; } VdecBits;
++static u32 vb_u(VdecBits* b, u32 k)
++{
++    u32 v = 0;
++    while (k--) {
++        if (b->bit >= b->n * 8u) return v << (k + 1);
++        v = v << 1 | ((b->p[b->bit >> 3] >> (7 - (b->bit & 7))) & 1u);
++        b->bit++;
++    }
++    return v;
++}
++static u32 vb_ue(VdecBits* b)
++{
++    u32 z = 0;
++    while (z < 32 && !vb_u(b, 1)) z++;
++    return z >= 32 ? 0 : ((1u << z) - 1u) + vb_u(b, z);
++}
++static void vb_scaling(VdecBits* b, int size)
++{
++    int last = 8, next = 8;
++    for (int j = 0; j < size; j++) {
++        if (next) { s32 d = (s32)vb_ue(b); d = (d & 1) ? (d + 1) / 2 : -(d / 2); next = (last + d + 256) % 256; }
++        last = next ? next : last;
++    }
++}
++static u32 vdec_avc_frame_ticks(const u8* au, u32 size, u16* pw, u16* ph)
++{
++    for (u32 i = 0; i + 4 < size; i++) {
++        if (au[i] || au[i + 1] || au[i + 2] != 1 || (au[i + 3] & 0x1F) != 7) continue;
++        /* The SPS's RBSP, emulation-prevention bytes removed (first 256 bytes). */
++        u8 r[256]; u32 n = 0;
++        for (u32 j = i + 4; j < size && n < sizeof r; j++) {
++            if (j >= i + 6 && au[j] == 3 && !au[j - 1] && !au[j - 2]) continue;
++            if (j + 2 < size && !au[j] && !au[j + 1] && au[j + 2] == 1) break;
++            r[n++] = au[j];
++        }
++        VdecBits b = { r, n, 0 };
++        const u32 profile = vb_u(&b, 8); vb_u(&b, 16); vb_ue(&b);
++        if (profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 ||
++            profile == 83 || profile == 86 || profile == 118 || profile == 128) {
++            const u32 cf = vb_ue(&b);
++            if (cf == 3) vb_u(&b, 1);
++            vb_ue(&b); vb_ue(&b); vb_u(&b, 1);
++            if (vb_u(&b, 1))
++                for (int k = 0; k < (cf != 3 ? 8 : 12); k++)
++                    if (vb_u(&b, 1)) vb_scaling(&b, k < 6 ? 16 : 64);
++        }
++        vb_ue(&b);                                     /* log2_max_frame_num */
++        const u32 poc = vb_ue(&b);
++        if (poc == 0) vb_ue(&b);
++        else if (poc == 1) { vb_u(&b, 1); vb_ue(&b); vb_ue(&b); const u32 c = vb_ue(&b); for (u32 k = 0; k < c && k < 256; k++) vb_ue(&b); }
++        vb_ue(&b); vb_u(&b, 1);
++        const u32 wmbs = vb_ue(&b) + 1u, hmap = vb_ue(&b) + 1u;
++        const u32 frame_mbs_only = vb_u(&b, 1);
++        if (!frame_mbs_only) vb_u(&b, 1);
++        vb_u(&b, 1);
++        u32 cl = 0, cr = 0, ct = 0, cb = 0;
++        if (vb_u(&b, 1)) { cl = vb_ue(&b); cr = vb_ue(&b); ct = vb_ue(&b); cb = vb_ue(&b); }
++        /* The displayed size (4:2:0: crop units of 2 pixels, 2 lines a field pair). */
++        { const u32 w = wmbs * 16u, hh = (2u - frame_mbs_only) * hmap * 16u;
++          const u32 cw = 2u * (cl + cr), ch = 2u * (2u - frame_mbs_only) * (ct + cb);
++          if (pw && w > cw && w - cw <= 4096u) *pw = (u16)(w - cw);
++          if (ph && hh > ch && hh - ch <= 4096u) *ph = (u16)(hh - ch); }
++        if (!vb_u(&b, 1)) return 0;                    /* no VUI */
++        if (vb_u(&b, 1)) { if (vb_u(&b, 8) == 255) vb_u(&b, 32); }
++        if (vb_u(&b, 1)) vb_u(&b, 1);
++        if (vb_u(&b, 1)) { vb_u(&b, 4); if (vb_u(&b, 1)) vb_u(&b, 24); }
++        if (vb_u(&b, 1)) { vb_ue(&b); vb_ue(&b); }
++        if (!vb_u(&b, 1)) return 0;                    /* no timing info */
++        const u32 units = vb_u(&b, 32), scale = vb_u(&b, 32);
++        if (!units || !scale || b.bit > n * 8u) return 0;
++        return (u32)((180000ull * units + scale / 2) / scale);   /* 2 ticks a frame (fields) */
++    }
++    return 0;
++}
++
+ /* ---------------------------------------------------------------------------
+  * Decoder path (libavcodec present)
+  * -----------------------------------------------------------------------*/
+@@ -350,6 +498,8 @@ s32 cellVdecStartSeq(CellVdecHandle handle)
+ 
+     VDEC_LOCK();
+     s_vdec[handle].seqStarted = 1;
++    s_vdec[handle].phHead = s_vdec[handle].phCount = s_vdec[handle].phInflight = 0;   /* a new sequence */
++    s_vdec[handle].nextPts = 0;
+     if (s_vdec[handle].ff) {
+         /* A new sequence: nothing from the last one is shown. */
+         vdec_ff_reset(s_vdec[handle].ff);
+@@ -380,11 +530,12 @@ s32 cellVdecEndSeq(CellVdecHandle handle)
+     if (ff)
+         vdec_ff_drain(s_vdec[handle].ff, vdec_on_picture, &s_vdec[handle]);
+     VDEC_UNLOCK();
+-    if (ff)
++    if (ff) {
+         vdec_notify_new_pics(handle);
+-
+-    /* Notify sequence done */
+-    vdec_notify(handle, CELL_VDEC_MSG_TYPE_SEQDONE, CELL_OK);
++        vdec_notify(handle, CELL_VDEC_MSG_TYPE_SEQDONE, CELL_OK);
++    } else {
++        vdec_post(handle, CELL_VDEC_MSG_TYPE_SEQDONE, CELL_OK);   /* after the pictures */
++    }
+ 
+     return CELL_OK;
+ }
+@@ -442,8 +593,13 @@ s32 cellVdecDecodeAu(CellVdecHandle handle, s32 mode, const CellVdecAuInfo* auIn
+         return CELL_OK;
+     }
+ 
+-    /* Step 1: Report AU consumed */
+-    vdec_notify(handle, CELL_VDEC_MSG_TYPE_AUDONE, CELL_OK);
++    VDEC_LOCK();
++    if (v->phCount + v->phInflight >= VDEC_BUSY_AT) {
++        { static unsigned n = 0;
++          if (n++ < 4) printf("[cellVdec] DecodeAu: BUSY, %u pictures not taken\n", v->phCount); }
++        VDEC_UNLOCK();
++        return (s32)CELL_VDEC_ERROR_BUSY;              /* the title must take pictures */
++    }
+ 
+     /* Step 2: Generate a dummy PICOUT callback.
+      * Without FFmpeg, we can't actually decode video. But games expect the
+@@ -451,21 +607,42 @@ s32 cellVdecDecodeAu(CellVdecHandle handle, s32 mode, const CellVdecAuInfo* auIn
+      * picture. Games that only check for completion (not pixel data) will
+      * proceed correctly. */
+     v->auCount++;
+-    memset(&v->lastPic, 0, sizeof(v->lastPic));
+-    v->lastPic.codecType = v->codecType;
+-    v->lastPic.startAddr = au.startAddr;
+-    v->lastPic.size      = au.size;
+-    v->lastPic.auNum     = v->auCount;
+-    v->lastPic.pts       = au.pts;
+-    v->lastPic.dts       = au.dts;
+-    v->lastPic.userData  = au.userData;
+-    v->lastPic.status    = 0; /* OK */
+-    v->lastPic.picFmt    = CELL_VDEC_PIC_FMT_YUV420P;
+-    v->lastPic.width     = v->width ? v->width : 1280;
+-    v->lastPic.height    = v->height ? v->height : 720;
+-    v->hasPic = 1;
+-
+-    vdec_notify(handle, CELL_VDEC_MSG_TYPE_PICOUT, CELL_OK);
++    CellVdecPicItem* ph = &v->phPics[(v->phHead + v->phCount + v->phInflight) % VDEC_QUEUE];
++    memset(ph, 0, sizeof(*ph));
++    ph->codecType = v->codecType;
++    ph->startAddr = au.startAddr;
++    ph->size      = au.size;
++    ph->auNum     = v->auCount;
++    /* An AU without a time stamp gets the next one on the stream's clock, as
++     * the decoder path does (patch 0072): a player that paces display by PTS
++     * otherwise holds every picture. One picture is the SPS's VUI frame
++     * time, 3003 ticks (29.97 Hz) when the stream has none. */
++    if (v->codecType == CELL_VDEC_CODEC_TYPE_AVC && au.size) {
++        u16 sw = 0, sh = 0;
++        const u32 t = vdec_avc_frame_ticks(vm_ptr8(au.startAddr), au.size, &sw, &sh);
++        if (sw && sh && (sw != v->width || sh != v->height)) {
++            printf("[cellVdec] handle %u: the stream's SPS gives %ux%u pictures\n", (u32)VDEC_HANDLE_OF(handle), sw, sh);
++            v->width = sw; v->height = sh;
++        }
++        if (t && t != v->phTicks) {
++            printf("[cellVdec] handle %u: the stream's SPS gives %u ticks a picture\n", (u32)VDEC_HANDLE_OF(handle), t);
++            v->phTicks = t;
++        }
++    }
++    ph->pts       = au.pts == ~0ull ? v->nextPts : au.pts;
++    ph->dts       = au.dts == ~0ull ? ph->pts : au.dts;
++    v->nextPts    = ph->pts + (v->phTicks ? v->phTicks : 3003u);
++    ph->userData  = au.userData;
++    ph->status    = 0; /* OK */
++    ph->picFmt    = CELL_VDEC_PIC_FMT_YUV420P;
++    ph->width     = v->width ? v->width : 1280;
++    ph->height    = v->height ? v->height : 720;
++    v->phInflight++;
++    VDEC_UNLOCK();
++
++    /* AUDONE, then PICOUT, from the decoder's thread. */
++    vdec_post(handle, CELL_VDEC_MSG_TYPE_AUDONE, CELL_OK);
++    vdec_post(handle, CELL_VDEC_MSG_TYPE_PICOUT, CELL_OK);
+ 
+     return CELL_OK;
+ }
+@@ -569,9 +746,13 @@ s32 cellVdecGetPicItem(CellVdecHandle handle, const CellVdecPicItem** picItem)
+         VDEC_UNLOCK();
+         return CELL_OK;
+     }
+-    if (!s_vdec[handle].hasPic)
++    VDEC_LOCK();
++    if (!v->phCount) {
++        VDEC_UNLOCK();
+         return (s32)CELL_VDEC_ERROR_EMPTY;
+-    vdec_write_item(handle, &v->lastPic);
++    }
++    vdec_write_item(handle, &v->phPics[v->phHead]);
++    VDEC_UNLOCK();
+     vm_write32(out, VDEC_ITEM_EA(handle));
+     return CELL_OK;
+ }
+@@ -620,36 +801,42 @@ s32 cellVdecGetPicture(CellVdecHandle handle, const void* format, void* outBuff)
+         VDEC_UNLOCK();
+         return rc;
+     }
+-    if (!v->hasPic)
++    VDEC_LOCK();
++    if (!v->phCount) {
++        VDEC_UNLOCK();
+         return (s32)CELL_VDEC_ERROR_EMPTY;
+-    v->hasPic = 0;
++    }
++    const CellVdecPicItem* pic = &v->phPics[v->phHead];
++    const u32 w = pic->width, h = pic->height;
++    v->phHead = (v->phHead + 1u) % VDEC_QUEUE;
++    v->phCount--;
++    VDEC_UNLOCK();
+     if (!dst)
+         return CELL_OK;                                /* a skip: consume only */
+ 
++    /* A black picture, byte for byte as the guest reads it (patch 0072: the
++     * fill went through 32-bit host-order stores, which put ARGB's alpha in
++     * the last byte instead of the first, and RGBA's in the first; and it was
++     * slow enough, one store a word, that a 59.94 Hz movie fell behind). */
+     u32 type  = vm_read32(fmt_ea + 0);
+     u8  alpha = vm_read8(fmt_ea + 8);
+-    u32 w = v->lastPic.width, h = v->lastPic.height;
+-    u8 row[4096 * 4];
+-    u32 rowlen;
++    u8* out = vm_ptr8(dst);
+     switch (type) {
+-    case 0: case 1:                                    /* ARGB32 / RGBA32 */
+-        rowlen = w * 4; memset(row, 0, rowlen);
+-        for (u32 x = 0; x < w; x++) row[x * 4 + (type == 0 ? 0 : 3)] = alpha;
+-        break;
+-    case 2:                                            /* UYVY: U Y V Y */
+-        rowlen = w * 2;
+-        for (u32 x = 0; x < rowlen; x += 2) { row[x] = 0x80; row[x + 1] = 0x10; }
+-        break;
+-    default: {                                         /* YUV420 planar */
+-        memset(row, 0x10, w);
+-        for (u32 y = 0; y < h; y++) guest_struct_store(dst + y * w, row, w);
+-        memset(row, 0x80, w / 2);
+-        u32 c = dst + w * h;
+-        for (u32 y = 0; y < h; y++) guest_struct_store(c + y * (w / 2), row, w / 2);
++    case 0: case 1: {                                  /* ARGB32 / RGBA32 */
++        u8 px[4] = { 0, 0, 0, 0 };
++        px[type == 0 ? 0 : 3] = alpha;
++        for (u32 i = 0; i < w; i++) memcpy(out + i * 4u, px, 4);
++        for (u32 y = 1; y < h; y++) memcpy(out + (size_t)y * w * 4u, out, (size_t)w * 4u);
+         return CELL_OK; }
++    case 2:                                            /* UYVY: U Y V Y */
++        for (u32 x = 0; x < w * 2u; x += 2) { out[x] = 0x80; out[x + 1] = 0x10; }
++        for (u32 y = 1; y < h; y++) memcpy(out + (size_t)y * w * 2u, out, (size_t)w * 2u);
++        return CELL_OK;
++    default:                                           /* YUV420 planar: Y, then U and V */
++        memset(out, 0x10, (size_t)w * h);
++        memset(out + (size_t)w * h, 0x80, (size_t)w * h / 2u);
++        return CELL_OK;
+     }
+-    for (u32 y = 0; y < h; y++) guest_struct_store(dst + y * rowlen, row, rowlen);
+-    return CELL_OK;
+ }
+ 
+ /* cellVdecGetPictureExt(handle, format2, outBuff, arg4): GetPicture with a
+diff --git a/tests/test_pamf_header_dmux.c b/tests/test_pamf_header_dmux.c
+index c8edd35..f583705 100644
+--- a/tests/test_pamf_header_dmux.c
++++ b/tests/test_pamf_header_dmux.c
+@@ -3,23 +3,76 @@
+  *  - GetStreamOffsetAndSize / GetHeaderSize(2) / Verify read the PAMF file's
+  *    real layout: sizes in 2048-byte units at 0x08 and 0x0C, the SDK's codes.
+  *  - QueryAttr / OpenEx check their arguments (ARG), then answer FATAL (no
+- *    demuxer core) and write nothing. */
++ *    demuxer core) and write nothing, unless PS3_DMUX_PAMF=1.
++ *  - With PS3_DMUX_PAMF=1 (patch 0072): the PAMF demuxer core splits a
++ *    synthetic program stream into AVC and ATRAC3plus AUs, with the PES time
++ *    stamps, the random access point, the queue's back-pressure and a flush.
++ *  - The reader's EP calls and stream selection on the real layout (0072). */
+ #include "../libs/codec/cellPamf.h"
+ #include "../libs/codec/cellDmux.h"
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/mman.h>
++#include <stdlib.h>
++#include <pthread.h>
++#include <unistd.h>
++#include "../libs/codec/cellAdec.h"
++#include "../libs/codec/cellVdec.h"
++#include "ps3emu/guest_call.h"
+ 
+ uint8_t* vm_base;
++static uint32_t tr32(uint32_t ea);
++
++/* Guest callbacks: the demuxer's (OPD 0xDD00) and each ES's (0xEE00, 0xEE10)
++ * are recorded in order. */
++#define CB_DMUX 0xDD00u
++#define CB_ES_V 0xEE00u
++#define CB_ES_A 0xEE10u
++static pthread_mutex_t ev_mx = PTHREAD_MUTEX_INITIALIZER;
++static pthread_t ev_main;
++static volatile int ev_adec_on_caller, ev_adec_other, ev_vdec_picout, ev_vdec_on_caller;
++static volatile int ev_done, ev_progend, ev_au_v, ev_au_a, ev_flush_v;
++static void test_caller(uint32_t opd, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
++                        uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
++{
++    (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a0;
++    pthread_mutex_lock(&ev_mx);
++    if (opd == 0xBB00u) {                       /* the vdec's callback (0072) */
++        if (a1 == 1u /* PICOUT */) ev_vdec_picout++;
++        if (pthread_equal(pthread_self(), ev_main)) ev_vdec_on_caller++;
++    } else if (opd == 0xAA00u) {                       /* the adec's callback (0072) */
++        if (pthread_equal(pthread_self(), ev_main)) ev_adec_on_caller++; else ev_adec_other++;
++    } else if (opd == CB_DMUX) {
++        const uint32_t t = tr32((uint32_t)a1);
++        if (t == CELL_DMUX_MSG_TYPE_DEMUX_DONE) ev_done++;
++        if (t == CELL_DMUX_MSG_TYPE_PROG_END_CODE) ev_progend++;
++    } else {
++        const uint32_t t = tr32((uint32_t)a2);
++        if (opd == CB_ES_V && t == CELL_DMUX_ES_MSG_TYPE_AU_FOUND) ev_au_v++;
++        if (opd == CB_ES_V && t == CELL_DMUX_ES_MSG_TYPE_FLUSH_DONE) ev_flush_v++;
++        if (opd == CB_ES_A && t == CELL_DMUX_ES_MSG_TYPE_AU_FOUND) ev_au_a++;
++    }
++    pthread_mutex_unlock(&ev_mx);
++}
++ps3_guest_caller_fn g_ps3_guest_caller = test_caller;
++
++static int wait_for(volatile int* v, int n)
++{
++    for (int i = 0; i < 400 && *v < n; i++) usleep(5000);
++    return *v >= n;
++}
+ uint32_t ppu_vm_size;
+ int g_resv_store_active;
+ uint32_t g_ww_lo, g_ww_hi;
++uint32_t ppu_hle_inject_base = 0xC00000;   /* cellAdec scratch, inside the test memory */
++_Thread_local void* g_active_ctx;   /* cellAdec.c reads the guest lr through it */
+ 
+ static int fails;
+ #define CHECK(c, ...) do { const int ok_ = (c); printf(ok_ ? "[PASS] " : "[FAIL] "); printf(__VA_ARGS__); \
+                            printf("\n"); if (!ok_) fails++; } while (0)
+ 
+ static void be32w(uint32_t ea, uint32_t v) { uint8_t* p = vm_base + ea; p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
++static uint32_t tr32(uint32_t ea) { const uint8_t* p = vm_base + ea; return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+ static uint64_t be64r(uint32_t ea) { uint64_t v = 0; for (int i = 0; i < 8; i++) v = v << 8 | vm_base[ea + i]; return v; }
+ 
+ #define HDR 0x10000u
+@@ -34,10 +87,17 @@ static void make_header(void)
+     be32w(HDR + 0x50, 0x200);     /* sequence info: 0x200 bytes after its size word */
+ }
+ 
++static void reader_ep_tests(void);
++static void vdec_tests(void);
++
+ int main(void)
+ {
+     setvbuf(stdout, NULL, _IONBF, 0);
+-    vm_base = (uint8_t*)mmap(NULL, 0x100000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    ev_main = pthread_self();
++    vm_base = (uint8_t*)mmap(NULL, 0x1000000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    const char* core_env = getenv("PS3_DMUX_PAMF");
++    const int core = core_env && *core_env == '1';
++    if (core) { int demux_core_tests(void); return demux_core_tests(); }
+     const uint64_t file = 0x1800ull + 261476ull * 0x800;
+     make_header();
+ 
+@@ -188,7 +248,281 @@ int main(void)
+         CHECK(cellPamfReaderGetEsFilterId(r, (void*)(uintptr_t)fid) == CELL_OK && vm_base[fid + 3] == 0xBD && vm_base[fid + 7] == 1 &&
+               vm_base[fid + 11] == 0, "0071 reader: ATRAC3plus ES filter id {0xBD, 1, 0, 0}");
+     }
++    reader_ep_tests();
++    vdec_tests();
+     if (fails) { printf("%d check(s) failed\n", fails); return 1; }
+     puts("test_pamf_header_dmux: OK");
+     return 0;
+ }
++
++/* Patch 0072: EPs, stream selection and the AVC size on the real layout. */
++static void reader_ep_tests(void)
++{
++    make_header();
++    vm_base[HDR + 0x87] = 3;
++    uint8_t* s0 = vm_base + HDR + 0x88;
++    s0[0] = 0x1B; s0[4] = 0xE0;
++    s0[48] = 0xDC; s0[48 + 4] = 0xBD; s0[48 + 5] = 0x00;
++    s0[96] = 0xDC; s0[96 + 4] = 0xBD; s0[96 + 5] = 0x01;
++    s0[16 + 8] = 0x01; s0[16 + 9] = 0x2C;              /* 300 x 16 = 4800 wide (both bytes) */
++    s0[16 + 10] = 0x00; s0[16 + 11] = 0x44;
++    /* Stream 0's EP table at 0x400: three entries. */
++    be32w(HDR + 0x88 + 8, 0x400); be32w(HDR + 0x88 + 12, 3);
++    const uint32_t ept = HDR + 0x400;
++    const uint32_t pts[3] = { 89310, 539310, 989310 };
++    for (int i = 0; i < 3; i++) {
++        uint8_t* e = vm_base + ept + i * 12;
++        e[0] = (uint8_t)((i == 2 ? 1 : 0) << 6); e[1] = (uint8_t)(i + 1);   /* indexN-1, nThRef-1 */
++        e[2] = 0; e[3] = 0;
++        be32w(ept + i * 12 + 4, pts[i]);
++        be32w(ept + i * 12 + 8, 100u * (uint32_t)i);
++    }
++    const uint32_t rd = 0x64000, it = 0x65000, ep = 0x65100, ts = 0x65200, inf = 0x65300, fid = 0x65400;
++    CellPamfReader* r = (CellPamfReader*)(uintptr_t)rd;
++    const uint64_t file = 0x1800ull + 261476ull * 0x800;
++    CHECK(cellPamfReaderInitialize(r, (void*)(uintptr_t)HDR, (u32)file, 0) == CELL_OK, "0072 reader: initialize");
++    CHECK(cellPamfReaderSetStreamWithIndex(r, 0) == CELL_OK && cellPamfReaderGetNumberOfEp(r) == 3,
++          "0072 EPs: the AVC stream's header says 3 EPs (the count is the return value)");
++    CHECK(cellPamfReaderGetStreamInfo(r, (void*)(uintptr_t)inf, 0x20) == CELL_OK &&
++          vm_base[inf + 0x0A] == 0x12 && vm_base[inf + 0x0B] == 0xC0, "0072 AVC size from both bytes: 4800");
++    be32w(ts, 0); be32w(ts + 4, 600000);
++    CHECK(cellPamfReaderGetEpIteratorWithTimeStamp(r, (void*)(uintptr_t)ts, (void*)(uintptr_t)it) == CELL_OK &&
++          vm_base[it] == 1 && tr32(it + 4) == 1 && tr32(it + 8) == 3 && tr32(it + 0xC) == ept + 12,
++          "0072 EPs: time 600000 -> entry 1 (the last at or before it)");
++    CHECK(cellPamfEpIteratorGetEp((void*)(uintptr_t)it, (void*)(uintptr_t)ep) == CELL_OK &&
++          tr32(ep) == 1 && tr32(ep + 4) == 2 * 0x800 + 0x800 && tr32(ep + 0xC) == 539310 &&
++          be64r(ep + 0x10) == 100ull * 0x800, "0072 EPs: entry 1 unpacked (indexN, nThRefPictureOffset, PTS, rpnOffset)");
++    CHECK(cellPamfEpIteratorMove((void*)(uintptr_t)it, 5, (void*)(uintptr_t)ep) == 1 && tr32(it + 4) == 2 &&
++          tr32(ep) == 2 && tr32(ep + 0xC) == 989310, "0072 EPs: moving 5 stops at the last entry (1 step)");
++    CHECK(cellPamfEpIteratorMove((void*)(uintptr_t)it, -9, 0) == -2 && tr32(it + 4) == 0, "0072 EPs: moving back stops at entry 0");
++    be32w(ts + 4, 10);
++    CHECK(cellPamfReaderGetEpIteratorWithTimeStamp(r, (void*)(uintptr_t)ts, (void*)(uintptr_t)it) == CELL_OK && tr32(it + 4) == 0,
++          "0072 EPs: a time before every EP -> entry 0");
++    CHECK(cellPamfReaderGetEpIteratorWithIndex(r, 2, (void*)(uintptr_t)it) == CELL_OK && tr32(it + 0xC) == ept + 24,
++          "0072 EPs: iterator at index 2");
++    CHECK((uint32_t)cellPamfReaderGetEpIteratorWithIndex(r, 3, (void*)(uintptr_t)it) == CELL_PAMF_ERROR_INVALID_ARG, "0072 EPs: index 3: INVALID_ARG");
++    CHECK(cellPamfReaderSetStreamWithTypeAndIndex(r, CELL_PAMF_STREAM_TYPE_ATRAC3PLUS, 1) == 2 && cellPamfReaderGetStreamIndex(r) == 2,
++          "0072: the second ATRAC3plus stream is stream 2");
++    CHECK(cellPamfReaderSetStreamWithTypeAndIndex(r, 21, 0) == 1, "0072: AUDIO index 0 is stream 1");
++    CHECK((uint32_t)cellPamfReaderSetStreamWithTypeAndIndex(r, CELL_PAMF_STREAM_TYPE_AC3, 0) == CELL_PAMF_ERROR_STREAM_NOT_FOUND, "0072: no AC3 stream");
++    CHECK(cellPamfReaderSetStreamWithTypeAndChannel(r, CELL_PAMF_STREAM_TYPE_ATRAC3PLUS, 1) == 2,
++          "0072: ATRAC3plus channel 1 is stream 2 (the channel is not an index)");
++    CHECK((uint32_t)cellPamfReaderSetStreamWithTypeAndChannel(r, CELL_PAMF_STREAM_TYPE_ATRAC3PLUS, 2) == CELL_PAMF_ERROR_STREAM_NOT_FOUND,
++          "0072: no ATRAC3plus channel 2");
++    CHECK(cellPamfReaderGetNumberOfEp(r) == 0, "0072 EPs: stream 2 has none");
++    CHECK((uint32_t)cellPamfReaderGetEpIteratorWithTimeStamp(r, (void*)(uintptr_t)ts, (void*)(uintptr_t)it) == CELL_PAMF_ERROR_EP_NOT_FOUND,
++          "0072 EPs: no EP: EP_NOT_FOUND");
++    memset(vm_base + fid, 0xAA, 16);
++    CHECK(cellPamfStreamTypeToEsFilterId(CELL_PAMF_STREAM_TYPE_ATRAC3PLUS, 1, (void*)(uintptr_t)fid) == CELL_OK &&
++          tr32(fid) == 0xBD && tr32(fid + 4) == 1 && tr32(fid + 8) == 0, "0072: type-to-filter-id writes big-endian words");
++    {   /* cellAdec handles are never 0; OpenEx exists (0072). */
++        const uint32_t at = 0x66000, cb = 0x66100, h = 0x66200;
++        be32w(at, 3); be32w(cb, 0xAA00); be32w(cb + 4, 0); be32w(h, 0);
++        CHECK(cellAdecOpenEx((const CellAdecType*)(uintptr_t)at, (const void*)(uintptr_t)0x66300,
++                             (const CellAdecCb*)(uintptr_t)cb, (CellAdecHandle*)(uintptr_t)h) == CELL_OK &&
++              tr32(h) == 1, "0072 adec: OpenEx opens handle 1, not 0");
++        {   /* Three AUs in a row: three outputs, taken in order (a single slot kept only the last). */
++            const uint32_t hh = tr32(h), au = 0x66400, pi = 0x66500;
++            for (int k = 0; k < 3; k++) { be32w(au + k * 0x20, 0x70000 + k); be32w(au + k * 0x20 + 4, 696); }
++            for (int k = 0; k < 3; k++) cellAdecDecodeAu(hh, (const CellAdecAuInfo*)(uintptr_t)(au + k * 0x20));
++            int ok = 1;
++            for (int k = 0; k < 3; k++) {
++                int got = 0;   /* the outputs come from the decoder's thread */
++                for (int t = 0; t < 400 && !got; t++)
++                    if (cellAdecGetPcmItem(hh, (const CellAdecPcmItem**)(uintptr_t)pi) == CELL_OK) got = 1; else usleep(2000);
++                ok &= got && tr32(tr32(pi) + 0x18) == 0x70000u + (uint32_t)k;
++                ok &= cellAdecGetPcm(hh, 0) == CELL_OK;
++            }
++            CHECK(ok && (uint32_t)cellAdecGetPcmItem(hh, (const CellAdecPcmItem**)(uintptr_t)pi) == CELL_ADEC_ERROR_EMPTY,
++                  "0072 adec: three decoded AUs give three outputs in order, then EMPTY");
++            CHECK(wait_for(&ev_adec_other, 6) && ev_adec_on_caller == 0,
++                  "0072 adec: AUDONE and PCMOUT come from the decoder's own thread, never the DecodeAu caller's (%d/%d)",
++                  ev_adec_on_caller, ev_adec_other);
++        }
++        CHECK(cellAdecClose(tr32(h)) == CELL_OK && (uint32_t)cellAdecClose(0) == CELL_ADEC_ERROR_ARG,
++              "0072 adec: handle 1 closes, handle 0 is ARG");
++    }
++}
++
++/* ---- the demuxer core (PS3_DMUX_PAMF=1) ---- */
++static uint32_t put_pts(uint8_t* q, uint64_t pts)
++{
++    q[0] = (uint8_t)(0x21 | ((pts >> 29) & 0x0E)); q[1] = (uint8_t)(pts >> 22);
++    q[2] = (uint8_t)(((pts >> 14) & 0xFE) | 1);   q[3] = (uint8_t)(pts >> 7);
++    q[4] = (uint8_t)(((pts << 1) & 0xFE) | 1);
++    return 5;
++}
++
++/* One 2048-byte pack at ea: pack header, an optional system header with a
++ * private stream 2 for video channel 0, one PES. */
++static void make_pack(uint32_t ea, int ps2, uint32_t sid, const uint8_t* payload, uint32_t n, uint64_t pts)
++{
++    uint8_t* p = vm_base + ea;
++    memset(p, 0, 0x800);
++    p[0] = 0; p[1] = 0; p[2] = 1; p[3] = 0xBA; p[13] = 0xF8;
++    uint32_t o = 14;
++    if (ps2) {
++        p[o] = 0; p[o + 1] = 0; p[o + 2] = 1; p[o + 3] = 0xBB; p[o + 4] = 0; p[o + 5] = 12; o += 18;
++        p[o] = 0; p[o + 1] = 0; p[o + 2] = 1; p[o + 3] = 0xBF; p[o + 4] = 0; p[o + 5] = 2; p[o + 6] = 0x00; p[o + 7] = 0xE0; o += 8;
++    }
++    uint8_t* q = p + o;
++    q[0] = 0; q[1] = 0; q[2] = 1; q[3] = (uint8_t)sid;
++    uint32_t h = 0;
++    q[6] = 0x81; q[7] = pts != ~0ull ? 0x80 : 0;
++    if (pts != ~0ull) h = put_pts(q + 9, pts);
++    q[8] = (uint8_t)h;
++    memcpy(q + 9 + h, payload, n);
++    const uint32_t len = 3 + h + n;
++    q[4] = (uint8_t)(len >> 8); q[5] = (uint8_t)len;
++}
++
++int demux_core_tests(void)
++{
++    const uint32_t type = 0x30000, res = 0x30100, cb = 0x30200, handle = 0x30300, attr = 0x30400;
++    const uint32_t fv = 0x30500, fa = 0x30600, rv = 0x30700, ra = 0x30800, cbv = 0x30900, cba = 0x30A00, hv = 0x30B00, ha = 0x30C00;
++    const uint32_t ppinfo = 0x30D00, ppspec = 0x30D10;
++    memset(vm_base + 0x30000, 0, 0x1000);
++    be32w(type, 1);
++    CHECK(cellDmuxQueryAttr(type, attr) == CELL_OK && tr32(attr) == 0x3E936 && tr32(attr + 4) == 0x260000,
++          "core: QueryAttr answers libdmux's memory size and version");
++    be32w(res + 0, 0x100000); be32w(res + 4, 0x3E936); be32w(res + 8, 1000); be32w(res + 0xC, 0x4000);
++    be32w(res + 0x10, 0x50000); be32w(res + 0x14, 0x01010101); be32w(res + 0x18, 0x01010101); be32w(res + 0x1C, 1);
++    be32w(cb, CB_DMUX); be32w(cb + 4, 0x1234);
++    CHECK(cellDmuxOpenEx(type, res, cb, handle) == CELL_OK && tr32(handle) == 0x100000, "core: OpenEx -> a handle in the given memory");
++    const uint32_t dh = tr32(handle);
++    be32w(fv, 0xE0); be32w(fv + 4, 0); be32w(fv + 8, 1);
++    be32w(fa, 0xBD); be32w(fa + 4, 0); be32w(fa + 8, 0);
++    CHECK(cellDmuxQueryEsAttr(type, fv, 0, attr) == CELL_OK && tr32(attr) == 0x46BA49, "core: AVC ES memory (level 4.2)");
++    CHECK(cellDmuxQueryEsAttr(type, fa, 0, attr) == CELL_OK && tr32(attr) == 0x73D9, "core: ATRAC3plus ES memory");
++    be32w(rv, 0x200000); be32w(rv + 4, 0x46BA48);
++    be32w(cbv, CB_ES_V); be32w(cba, CB_ES_A);
++    CHECK((uint32_t)cellDmuxEnableEs(dh, fv, rv, cbv, 0, hv) == CELL_DMUX_ERROR_ARG, "core: EnableEs with too little memory: ARG");
++    be32w(rv + 4, 0x46BA49);
++    be32w(ra, 0x700000); be32w(ra + 4, 0x73D9);
++    CHECK(cellDmuxEnableEs(dh, fv, rv, cbv, 0, hv) == CELL_OK && cellDmuxEnableEs(dh, fa, ra, cba, 0, ha) == CELL_OK,
++          "core: AVC and ATRAC3plus ES enabled");
++    const uint32_t ev = tr32(hv), ea_ = tr32(ha);
++
++    /* AVC: AU1 (delimiter + IDR) and the start of AU2 in PES 1 (PTS 1000, after
++     * a private stream 2); the rest of AU2 and AU3 in PES 2 (PTS 4000). */
++    uint8_t v1[64], v2[64], a1[64];
++    uint32_t n1 = 0, n2 = 0;
++    const uint8_t aud[5] = { 0, 0, 1, 9, 0xF0 };
++    memcpy(v1 + n1, aud, 5); n1 += 5; memset(v1 + n1, 0x11, 20); n1 += 20;    /* AU1: 25 bytes */
++    memcpy(v1 + n1, aud, 5); n1 += 5; memset(v1 + n1, 0x22, 10); n1 += 10;    /* AU2 part 1: 15 */
++    memset(v2 + n2, 0x22, 20); n2 += 20;                                      /* AU2 part 2: 20 */
++    memcpy(v2 + n2, aud, 5); n2 += 5; memset(v2 + n2, 0x33, 7); n2 += 7;      /* AU3: 12 */
++    /* ATRAC3plus: the 4-byte private header, then two 24-byte frames. */
++    uint32_t na = 0;
++    a1[na++] = 0x00; a1[na++] = 0x02; a1[na++] = 0; a1[na++] = 0;
++    for (int f = 0; f < 2; f++) { a1[na++] = 0x0F; a1[na++] = 0xD0; a1[na++] = 0x00; a1[na++] = 0x01;
++                                  memset(a1 + na, 0x40 + f, 20); na += 20; }
++    const uint32_t st = 0x800000;
++    make_pack(st + 0x000, 1, 0xE0, v1, n1, 1000);
++    make_pack(st + 0x800, 0, 0xBD, a1, na, 2000);
++    make_pack(st + 0x1000, 0, 0xE0, v2, n2, 4000);
++    vm_base[st + 0x1800] = 0; vm_base[st + 0x1801] = 0; vm_base[st + 0x1802] = 1; vm_base[st + 0x1803] = 0xB9;
++    CHECK(cellDmuxSetStream(dh, st, 0x1804, 0, 0xABCDull) == CELL_OK, "core: SetStream");
++    CHECK(wait_for(&ev_done, 1), "core: DEMUX_DONE after the stream");
++    CHECK(ev_progend == 1, "core: the program end code is reported");
++    CHECK(ev_au_v == 2 && ev_au_a == 2, "core: 2 AVC AUs (the third waits for its end) and 2 ATRAC3plus AUs found");
++
++    CHECK(cellDmuxGetAu(ev, ppinfo, ppspec) == CELL_OK, "core: GetAu AVC 1");
++    uint32_t ai = tr32(ppinfo);
++    CHECK(tr32(ai + 4) == 25 && vm_base[tr32(ai)] == 0 && vm_base[tr32(ai) + 3] == 9 && vm_base[tr32(ai) + 24] == 0x11 &&
++          tr32(ai + 0x1C) == 1000 && tr32(ai + 0x18) == 0 && vm_base[ai + 0x0C] == 1 && be64r(ai + 0x10) == 0xABCD &&
++          tr32(ppspec) == ai + 0x30, "core: AU 1 = 25 bytes from the delimiter, PTS 1000, random access point, userData");
++    CHECK(cellDmuxGetAu(ev, ppinfo, 0) == CELL_OK, "core: GetAu AVC 2");
++    ai = tr32(ppinfo);
++    CHECK(tr32(ai + 4) == 35 && vm_base[tr32(ai) + 34] == 0x22 && tr32(ai + 0x1C) == 0xFFFFFFFFu && vm_base[ai + 0x0C] == 0,
++          "core: AU 2 spans both PES packets (35 bytes), no PTS of its own, not a random access point");
++    CHECK((uint32_t)cellDmuxGetAu(ev, ppinfo, 0) == CELL_DMUX_ERROR_EMPTY, "core: no third AU yet: EMPTY");
++    CHECK(cellDmuxPeekAu(ea_, ppinfo, 0) == CELL_OK && cellDmuxGetAu(ea_, ppinfo, 0) == CELL_OK, "core: PeekAu then GetAu ATRAC3plus 1");
++    ai = tr32(ppinfo);
++    CHECK(tr32(ai + 4) == 24 && vm_base[tr32(ai)] == 0x0F && vm_base[tr32(ai) + 23] == 0x40 && tr32(ai + 0x1C) == 2000,
++          "core: ATRAC3plus AU 1 = one 24-byte frame, PTS 2000");
++    CHECK(cellDmuxGetAu(ea_, ppinfo, 0) == CELL_OK && tr32(tr32(ppinfo) + 0x1C) == 0xFFFFFFFFu, "core: ATRAC3plus AU 2 has no PTS");
++    CHECK(cellDmuxReleaseAu(ev) == CELL_OK && cellDmuxReleaseAu(ev) == CELL_OK && (uint32_t)cellDmuxReleaseAu(ev) == CELL_DMUX_ERROR_SEQ,
++          "core: two AVC releases, a third is SEQ");
++    CHECK(cellDmuxFlushEs(ev) == CELL_OK && wait_for(&ev_flush_v, 1) && ev_au_v == 3, "core: FlushEs emits AU 3, then FLUSH_DONE");
++    CHECK(cellDmuxGetAu(ev, ppinfo, 0) == CELL_OK && tr32(tr32(ppinfo) + 4) == 12 && tr32(tr32(ppinfo) + 0x1C) == 4000,
++          "core: AU 3 = 12 bytes, PTS 4000");
++    cellDmuxReleaseAu(ev); cellDmuxReleaseAu(ea_); cellDmuxReleaseAu(ea_);
++
++    /* Back-pressure: 0x45 one-frame packs; the queue holds 0x40 until AUs are released. */
++    for (int i = 0; i < 0x45; i++) {
++        uint8_t f[32]; uint32_t k = 0;
++        f[k++] = 0; f[k++] = 1; f[k++] = 0; f[k++] = 0;
++        f[k++] = 0x0F; f[k++] = 0xD0; f[k++] = 0x00; f[k++] = 0x01; memset(f + k, i, 20); k += 20;
++        make_pack(st + (uint32_t)i * 0x800, 0, 0xBD, f, k, ~0ull);
++    }
++    /* Every frame completes when its 24 bytes are in, so all 0x45 are AUs. */
++    const int before = ev_au_a;
++    CHECK(cellDmuxSetStream(dh, st, 0x45 * 0x800, 0, 7) == CELL_OK, "core: SetStream of 0x45 ATRAC3plus frames");
++    usleep(200000);
++    CHECK(ev_au_a - before == 0x40 && ev_done == 1, "core: 0x40 AUs queued, then the demuxer waits (no DEMUX_DONE)");
++    CHECK((uint32_t)cellDmuxSetStream(dh, st, 0x800, 0, 7) == CELL_DMUX_ERROR_BUSY, "core: SetStream while running: BUSY");
++    for (int i = 0; i < 0x45; i++) {
++        for (int t = 0; t < 400 && cellDmuxGetAu(ea_, ppinfo, 0) != CELL_OK; t++) usleep(2000);
++        if (vm_base[tr32(tr32(ppinfo)) + 8] != (uint8_t)i) { CHECK(0, "core: AU %d out of order", i); break; }
++        cellDmuxReleaseAu(ea_);
++    }
++    CHECK(wait_for(&ev_done, 2) && ev_au_a - before == 0x45, "core: after the releases all 0x45 AUs came, in order, and DEMUX_DONE");
++    CHECK(cellDmuxDisableEs(ea_) == CELL_OK && cellDmuxDisableEs(ev) == CELL_OK && cellDmuxClose(dh) == CELL_OK, "core: disable and close");
++    CHECK((uint32_t)cellDmuxClose(dh) == CELL_DMUX_ERROR_ARG, "core: a closed handle is ARG");
++    if (fails) { printf("%d check(s) failed\n", fails); return 1; }
++    puts("test_pamf_header_dmux (core): OK");
++    return 0;
++}
++
++/* Patch 0072: the callback-only vdec takes its picture size and time from the
++ * stream's SPS, sends PICOUT from its own thread, and writes its black picture
++ * byte for byte. A synthetic AVC AU: delimiter + an SPS of 1920x1088 cropped
++ * to 1080, VUI timing 1001/120000 (59.94 frames a second). */
++static uint8_t s_bits[64]; static uint32_t s_nbits;
++static void put(uint32_t v, int n) { while (n--) { if (v >> n & 1) s_bits[s_nbits >> 3] |= (uint8_t)(0x80 >> (s_nbits & 7)); s_nbits++; } }
++static void put_ue(uint32_t v) { uint32_t x = v + 1; int n = 0; while ((x >> n) > 1) n++; put(0, n); put(x, n + 1); }
++static void vdec_tests(void)
++{
++    memset(s_bits, 0, sizeof s_bits); s_nbits = 0;
++    put(100, 8); put(0, 8); put(42, 8); put_ue(0);           /* High, level 4.2, sps 0 */
++    put_ue(1); put_ue(0); put_ue(0); put(0, 1); put(0, 1);    /* 4:2:0, 8-bit, no scaling */
++    put_ue(0); put_ue(2); put_ue(1); put(0, 1);               /* frame_num, POC type 2, 1 ref */
++    put_ue(119); put_ue(67); put(1, 1); put(1, 1);            /* 120 x 68 MBs, frames only */
++    put(1, 1); put_ue(0); put_ue(0); put_ue(0); put_ue(4);    /* crop bottom 8 lines */
++    put(1, 1); put(0, 1); put(0, 1); put(0, 1); put(0, 1);    /* VUI: no aspect/overscan/signal/chroma loc */
++    put(1, 1); put(1001, 32); put(120000, 32); put(1, 1);     /* timing info */
++    const uint32_t au = 0x67000, ai = 0x67800, ty = 0x67900, cb = 0x67910, h = 0x67920, it = 0x67930, fmt = 0x67940;
++    const uint32_t pic = 0x200000;
++    uint8_t* p = vm_base + au; uint32_t n = 0;
++    const uint8_t aud[6] = { 0, 0, 1, 9, 0xF0, 0 };
++    memcpy(p, aud, 6); n = 6;
++    p[n++] = 0; p[n++] = 0; p[n++] = 1; p[n++] = 0x67;
++    memcpy(p + n, s_bits, (s_nbits + 7) / 8); n += (s_nbits + 7) / 8;
++    be32w(ty, 1); be32w(cb, 0xBB00); be32w(cb + 4, 0); be32w(h, 0);
++    CHECK(cellVdecOpen((const CellVdecType*)(uintptr_t)ty, 0, (const CellVdecCb*)(uintptr_t)cb, (CellVdecHandle*)(uintptr_t)h) == CELL_OK,
++          "0072 vdec: open (callback-only)");
++    const uint32_t hh = tr32(h);
++    cellVdecStartSeq(hh);
++    for (int k = 0; k < 2; k++) {
++        memset(vm_base + ai, 0, 0x20);
++        be32w(ai, au); be32w(ai + 4, n);
++        be32w(ai + 8, k ? 0xFFFFFFFFu : 0); be32w(ai + 12, k ? 0xFFFFFFFFu : 90000);
++        be32w(ai + 16, 0xFFFFFFFFu); be32w(ai + 20, 0xFFFFFFFFu);
++        CHECK(cellVdecDecodeAu(hh, 0, (const CellVdecAuInfo*)(uintptr_t)ai) == CELL_OK, "0072 vdec: decode AU %d", k);
++    }
++    CHECK(wait_for(&ev_vdec_picout, 2) && ev_vdec_on_caller == 0, "0072 vdec: two PICOUTs, from the decoder's thread");
++    CHECK(cellVdecGetPicItem(hh, (const CellVdecPicItem**)(uintptr_t)it) == CELL_OK, "0072 vdec: picture item 1");
++    uint32_t item = tr32(it), info = tr32(item + 0x48);
++    CHECK(vm_base[info] == 0x07 && vm_base[info + 1] == 0x80 && vm_base[info + 2] == 0x04 && vm_base[info + 3] == 0x38,
++          "0072 vdec: the SPS's displayed size, 1920 x 1080");
++    CHECK(tr32(item + 0x14) == 90000, "0072 vdec: picture 1 keeps its PTS");
++    be32w(fmt, 1); be32w(fmt + 4, 0); vm_base[fmt + 8] = 0x7F;
++    memset(vm_base + pic, 0xAA, 1920 * 1080 * 4 + 16);
++    CHECK(cellVdecGetPicture(hh, (const void*)(uintptr_t)fmt, (void*)(uintptr_t)pic) == CELL_OK &&
++          vm_base[pic + 3] == 0x7F && vm_base[pic] == 0 && vm_base[pic + 1920 * 1080 * 4 - 1] == 0x7F &&
++          vm_base[pic + 1920 * 1080 * 4] == 0xAA, "0072 vdec: RGBA32 black, alpha in byte 3, exactly 1920 x 1080 x 4 bytes");
++    CHECK(cellVdecGetPicItem(hh, (const CellVdecPicItem**)(uintptr_t)it) == CELL_OK &&
++          tr32(tr32(it) + 0x14) == 90000 + 1502, "0072 vdec: picture 2, without a PTS, is stamped one SPS frame (1502 ticks) later");
++    cellVdecClose(hh);
++}
+diff --git a/tools/test_pamf_header_dmux.py b/tools/test_pamf_header_dmux.py
+index e4a183f..c640319 100644
+--- a/tools/test_pamf_header_dmux.py
++++ b/tools/test_pamf_header_dmux.py
+@@ -3,8 +3,9 @@
+ 
+ The five were unresolved imports answering CELL_OK and writing nothing. The
+ PAMF header calls now read the file's real layout and give the SDK's codes;
+-the demuxer, which has no core here, checks its arguments and answers
+-CELL_DMUX_ERROR_FATAL with nothing written. Builds tests/test_pamf_header_dmux.c
++the demuxer checks its arguments and, without PS3_DMUX_PAMF=1, answers
++CELL_DMUX_ERROR_FATAL with nothing written; with it (patch 0072) its PAMF core
++splits a synthetic program stream into AVC and ATRAC3plus AUs. Builds tests/test_pamf_header_dmux.c
+ with the real cellPamf.c and cellDmux.c and runs it.
+ """
+ import os
+@@ -29,6 +30,8 @@ def main():
+                             '-I' + str(ROOT / 'libs/codec'),
+                             '-I' + str(ROOT / 'libs'),
+                             str(ROOT / 'tests/test_pamf_header_dmux.c'), str(ROOT / 'libs/codec/cellPamf.c'), str(ROOT / 'libs/codec/cellDmux.c'),
++                            str(ROOT / 'libs/codec/cellAdec.c'), str(ROOT / 'libs/codec/cellVdec.c'),
++                            str(ROOT / 'libs/codec/vdec_ffmpeg.c'), '-lpthread',
+                             *link, '-o', str(exe)],
+                            capture_output=True, text=True)
+         if r.returncode:
+@@ -36,7 +39,7 @@ def main():
+             print('FAIL: fixture did not build')
+             return 1
+         rc = 0
+-        for args, extra in (([], {}),):
++        for args, extra in (([], {'PS3_DMUX_PAMF': '0'}), ([], {'PS3_DMUX_PAMF': '1'})):
+             env = {k: v for k, v in os.environ.items() if k not in ('PS3_NET_ONLINE', 'PS3_NETCTL_OFFLINE_FAIL')}
+             env.update(extra)
+             r = subprocess.run([str(exe), *args], capture_output=True, text=True, timeout=30, env=env)
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index e468f1a..802454b 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -1002,6 +1002,96 @@ s32 cellSpursDestroyTaskset2(CellSpursTaskset* taskset)
+     return cellSpursDestroyTaskset(taskset);
+ }
+ 
++/* The second-version taskset calls (patch 0072; unresolved imports before,
++ * faking CELL_OK with nothing written). Behaviour as RPCS3's cellSpurs.cpp
++ * models it (read as a reference, no code taken):
++ *   CellSpursTasksetAttribute2 (0x200, 8-aligned): +0 revision, +4 name,
++ *     +8 u64 args, +0x10 u8 priority[8], +0x18 maxContention,
++ *     +0x1C enableClearLs, +0x20 taskNameBuffer;
++ *   CellSpursTaskAttribute2 (0x100, 16-aligned): +0 revision, +4 sizeContext,
++ *     +8 u64 eaContext, +0x10 lsPattern (16 bytes), +0x20 name;
++ *   CellSpursTaskset2 is 0x2900 bytes, 128-aligned. */
++s32 _cellSpursTasksetAttribute2Initialize(u32 attr, u32 revision)
++{
++    if (!attr) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
++    for (u32 o = 0; o < 0x200u; o += 4) vm_write32(attr + o, 0);
++    vm_write32(attr + 0x00, revision);
++    for (u32 i = 0; i < 8; i++) vm_write8(attr + 0x10 + i, 1);
++    vm_write32(attr + 0x18, 8);
++    return CELL_OK;
++}
++
++s32 _cellSpursTaskAttribute2Initialize(u32 attr, u32 revision)
++{
++    if (!attr) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
++    vm_write32(attr + 0x00, revision);
++    vm_write32(attr + 0x04, 0);
++    vm_write64(attr + 0x08, 0);
++    for (u32 o = 0; o < 16; o += 4) vm_write32(attr + 0x10 + o, 0);
++    vm_write32(attr + 0x20, 0);
++    return CELL_OK;
++}
++
++/* A taskset of the second version's size; the name, priorities, contention,
++ * clear-LS flag and task name buffer are not used by this taskset model. */
++s32 cellSpursCreateTaskset2(CellSpurs* spurs, CellSpursTaskset* taskset, u32 attr)
++{
++    const u64 args = attr ? vm_read64(attr + 0x08) : 0;
++    s32 rc = spurs_create_taskset(spurs, taskset, args, NULL, 0, 0x2900u);
++    if (rc != CELL_OK) return rc;
++    if (attr && (vm_read32(attr + 0x20) & 0xFu)) return CELL_SPURS_TASK_ERROR_ALIGN;
++    { extern void spu_taskset2_register(uint32_t);   /* its task exit codes at +0x1980 */
++      spu_taskset2_register((u32)(uintptr_t)taskset); }
++    printf("[cellSpurs] CreateTaskset2(taskset=0x%08X)\n", (u32)(uintptr_t)taskset);
++    return CELL_OK;
++}
++
++/* cellSpursCreateTask2(taskset, CellSpursTaskId* id, elf, CellSpursTaskArgument*
++ * argument, CellSpursTaskAttribute2* attr) (patch 0072; an unresolved import
++ * before, faking CELL_OK with no task): cellSpursCreateTask with the context
++ * and LS pattern from the attribute (none: no context). ASSUMPTION: the SDK's
++ * argument order as above; RPCS3 leaves the call unimplemented, so there is no
++ * behaviour reference. The ELF magic is checked, so a wrong order is loud. */
++s32 cellSpursCreateTask2(u32 taskset, u32 id, u32 elf, u32 argument, u32 attr)
++{
++    if (!taskset || !id || !elf) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
++    if (vm_read32(elf) != 0x7F454C46u) {
++        fprintf(stderr, "[cellSpurs] CreateTask2: 0x%08X is not an SPU ELF (0x%08X) -- argument order?\n",
++                elf, vm_read32(elf));
++        return CELL_SPURS_TASK_ERROR_INVAL;
++    }
++    u32 ctx = 0, size = 0, lsp = 0;
++    if (attr) { size = vm_read32(attr + 4); ctx = (u32)vm_read64(attr + 8); lsp = attr + 0x10; }
++    return cellSpursCreateTask((CellSpursTaskset*)(uintptr_t)taskset, (CellSpursTaskId*)(uintptr_t)id,
++                               (void*)(uintptr_t)elf, (void*)(uintptr_t)ctx, size, lsp, argument);
++}
++
++/* cellSpursJoinTask2(taskset, id, s32* exitCode) (patch 0072; unresolved
++ * before): waits until the task has exited -- its entry in the second-version
++ * taskset's exit-code array (+0x1980, 16 bytes a task; byte 15 low nibble 2 =
++ * exited, 4 = joined; the code at +8), written when the task ends
++ * (spu_taskset2_set_exit) -- marks it joined and hands back its exit code.
++ * ASSUMPTION: the SDK's argument order; no RPCS3 reference (unimplemented there). */
++s32 cellSpursJoinTask2(u32 taskset, u32 id, u32 exitCode)
++{
++    if (!taskset) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
++    if (id >= CELL_SPURS_MAX_TASK) return CELL_SPURS_TASK_ERROR_INVAL;
++    const u32 e = taskset + 0x1980u + 16u * id;
++    unsigned long long waited = 0;
++    while ((vm_read8(e + 15) & 0xFu) != 2u) {
++        if ((vm_read8(e + 15) & 0xFu) == 4u) return CELL_SPURS_TASK_ERROR_SRCH;   /* joined already */
++        usleep(200);
++        waited += 200;
++        if (waited % 5000000ull == 0)
++            fprintf(stderr, "[cellSpurs] JoinTask2(taskset 0x%08X, task %u): still waiting, %llu s\n",
++                    taskset, id, waited / 1000000ull);
++    }
++    const u32 code = vm_read32(e + 8);
++    vm_write8(e + 15, (u8)((vm_read8(e + 15) & 0xF0u) | 4u));
++    if (exitCode) vm_write32(exitCode, code);
++    return CELL_OK;
++}
++
+ s32 cellSpursShutdownTaskset(CellSpursTaskset* taskset)
+ {
+     taskset = GUEST_PTR(taskset, CellSpursTaskset*);
+diff --git a/libs/spurs/cellSpurs.h b/libs/spurs/cellSpurs.h
+index d807070..e4d8d54 100644
+--- a/libs/spurs/cellSpurs.h
++++ b/libs/spurs/cellSpurs.h
+@@ -243,6 +243,11 @@ s32 cellSpursCreateTasksetWithAttribute(CellSpurs* spurs,
+                                         const CellSpursTasksetAttribute* attr);
+ s32 cellSpursDestroyTaskset(CellSpursTaskset* taskset);
+ s32 cellSpursDestroyTaskset2(CellSpursTaskset* taskset);
++s32 _cellSpursTasksetAttribute2Initialize(u32 attr, u32 revision);
++s32 _cellSpursTaskAttribute2Initialize(u32 attr, u32 revision);
++s32 cellSpursCreateTaskset2(CellSpurs* spurs, CellSpursTaskset* taskset, u32 attr);
++s32 cellSpursCreateTask2(u32 taskset, u32 id, u32 elf, u32 argument, u32 attr);
++s32 cellSpursJoinTask2(u32 taskset, u32 id, u32 exitCode);
+ s32 cellSpursShutdownTaskset(CellSpursTaskset* taskset);
+ s32 cellSpursJoinTaskset(CellSpursTaskset* taskset);
+ 
+diff --git a/runtime/syscalls/sys_mmapper_pf.c b/runtime/syscalls/sys_mmapper_pf.c
+index c672e04..e82db4e 100644
+--- a/runtime/syscalls/sys_mmapper_pf.c
++++ b/runtime/syscalls/sys_mmapper_pf.c
+@@ -58,6 +58,7 @@
+ #ifndef _WIN32
+ #include <pthread.h>
+ #include <sys/mman.h>
++#include <dlfcn.h>
+ #endif
+ 
+ #define MM_PAGE        0x10000u          /* lv2's 64 KB page */
+@@ -307,6 +308,42 @@ static int pf_queue_alive(uint32_t qid)
+     return qid && qid <= SYS_EVENT_QUEUE_MAX && g_sys_event_queues[qid - 1].active;
+ }
+ 
++/* Who a NON-PPU fault is (patch 0072): the host thread's name and the host
++ * code that touched the page and its caller, as symbol+offset where the image
++ * exports one and as image+offset always (atos -o <binary> -l <base> <pc>
++ * names the lifted function: an SPU job, an HLE call, the RSX walker). */
++static void pf_host_who(char* out, size_t n, const EXCEPTION_POINTERS* ep)
++{
++    char name[64] = "";
++#ifndef _WIN32
++    pthread_getname_np(pthread_self(), name, sizeof name);
++#endif
++    uintptr_t pc = 0, lr = 0;
++    if (ep && ep->ContextRecord) {
++        pc = (uintptr_t)ep->ContextRecord->Pc;
++#if defined(__aarch64__) || defined(_M_ARM64)
++        lr = (uintptr_t)ep->ContextRecord->Lr;
++#endif
++    }
++    char at[2][160] = { "", "" };
++    const uintptr_t where[2] = { pc, lr };
++    for (int i = 0; i < 2; i++) {
++#ifndef _WIN32
++        Dl_info di;
++        if (where[i] && dladdr((void*)where[i], &di) && di.dli_fbase) {
++            if (di.dli_sname)
++                snprintf(at[i], sizeof at[i], "%s+0x%lx (image 0x%lx)", di.dli_sname,
++                         (unsigned long)(where[i] - (uintptr_t)di.dli_saddr), (unsigned long)(where[i] - (uintptr_t)di.dli_fbase));
++            else
++                snprintf(at[i], sizeof at[i], "image+0x%lx", (unsigned long)(where[i] - (uintptr_t)di.dli_fbase));
++            continue;
++        }
++#endif
++        snprintf(at[i], sizeof at[i], "0x%lx", (unsigned long)where[i]);
++    }
++    snprintf(out, n, "thread '%s', host pc %s, lr %s", name, at[0], at[1]);
++}
++
+ /* Fault ids for threads with no PPU identity of their own (see pf_veh). */
+ #define PF_HOST_ID_BASE 0x7FFE0000u
+ static PPU_THREAD_LOCAL uint32_t s_host_pf_id;
+@@ -341,8 +378,10 @@ static LONG WINAPI pf_veh(EXCEPTION_POINTERS* ep)
+             s_host_pf_id = PF_HOST_ID_BASE + __atomic_add_fetch(&s_host_pf_next, 1, __ATOMIC_ACQ_REL);
+         tid = s_host_pf_id;
+         host = 1;
++        char who[512];
++        pf_host_who(who, sizeof who, ep);
+         fprintf(stderr, "[pf] NON-PPU thread (fault id 0x%08llX) touched unmapped page 0x%08X of page-fault area 0x%08X; "
+-                "sent to the pager, waiting for the page\n", (unsigned long long)tid, page, a->start);
++                "sent to the pager, waiting for the page [%s, address 0x%08X]\n", (unsigned long long)tid, page, a->start, who, addr);
+     }
+ 
+     pf_fault* f = NULL;
+diff --git a/runtime/spu/spu_coherency.h b/runtime/spu/spu_coherency.h
+index 79f5423..8fe9705 100644
+--- a/runtime/spu/spu_coherency.h
++++ b/runtime/spu/spu_coherency.h
+@@ -46,11 +46,14 @@ void spu_lockline_unlock(void);
+ /* The lock-line lock for a section that reads or writes guest [ea, ea+size).
+  * A page of a page-fault area (lv2 327) that is not mapped yet is touched
+  * first, outside the lock: the touch faults to the title's pager and waits for
+- * its map there, so the section itself never waits on the pager while it holds
+- * the lock (a pager that needs the lock -- any reservation or coherent store
+- * on its way -- would otherwise wait for ever). Under the lock the range is
+- * checked again; a page the pager unmapped in between is touched again with
+- * the lock dropped. Without a page-fault area this is spu_lockline_lock(). */
++ * its map there, so the section does not wait on the pager for a page that is
++ * unmapped when it starts (a pager that needs the lock -- any reservation or
++ * coherent store on its way -- would otherwise wait for ever). Under the lock
++ * the range is checked again; a page the pager unmapped in between is touched
++ * again with the lock dropped. Not covered (review M-1, patch 0072): the pager
++ * unmapping a page while the section runs (ps3_mm_unmap does not take this
++ * lock); the section then faults holding it. Without a page-fault area this
++ * is spu_lockline_lock(). */
+ void spu_lockline_lock_resident(uint32_t ea, uint32_t size);
+ 
+ /* Set by lv2 327 (runtime/syscalls/sys_mmapper_pf.c) to ps3_pf_page_unmapped:
+diff --git a/tests/test_spu_lockline_page_fault.c b/tests/test_spu_lockline_page_fault.c
+index 3f4cd01..f9b1d0b 100644
+--- a/tests/test_spu_lockline_page_fault.c
++++ b/tests/test_spu_lockline_page_fault.c
+@@ -4,6 +4,8 @@
+  * waits for its map; taken under the lock, a pager that needs the lock before it
+  * maps (any reservation or coherent store on its way) waited for ever.
+  * spu_lockline_lock_resident touches the range first, outside the lock.
++ * Patch 0072 (batch 13 review M-1): the retry branch, a page the pager unmaps
++ * after the touch and before the lock is touched again with the lock dropped.
+  * Built by tools/test_spu_lockline_page_fault.py with sys_event.c,
+  * sys_memory.c, sys_mmapper_pf.c and spu_coherency.c. */
+ #include "../runtime/syscalls/sys_event.h"
+@@ -104,6 +106,21 @@ static int pager_once(void)
+     return 0;
+ }
+ 
++/* The retry round: the page hook unmaps the page (as the pager may at any
++ * time) on its first check under the lock, so the section must drop the lock,
++ * fault again and wait for a second map. */
++static int (*s_real_hook)(uint32_t);
++static volatile int s_hook_calls, s_unmapped_once;
++static int unmap_once_hook(uint32_t addr)
++{
++    const int n = __atomic_add_fetch(&s_hook_calls, 1, __ATOMIC_ACQ_REL);
++    if (n == 2 && !s_unmapped_once) {
++        uint32_t id = 0;
++        s_unmapped_once = ps3_mm_unmap(g_page, &id) == CELL_OK;
++    }
++    return s_real_hook(addr);
++}
++
+ /* One round in a child process (the old lock deadlocks, so it must be killable). */
+ static int round_in_child(int resident)
+ {
+@@ -112,10 +129,13 @@ static int round_in_child(int resident)
+     if (pid == 0) {
+         alarm(5);
+         g_resident = resident;
++        if (resident == 2) { s_real_hook = spu_pf_unmapped_hook; spu_pf_unmapped_hook = unmap_once_hook; }
+         pthread_t t;
+         pthread_create(&t, NULL, spu_side, NULL);
+         int prc = pager_once();
++        if (!prc && resident == 2) prc = pager_once();   /* the second fault, after the unmap */
+         pthread_join(t, NULL);
++        if (resident == 2 && (!s_unmapped_once || s_hook_calls < 4)) _exit(30);
+         _exit(prc ? 10 + prc : (g_seen == 0x5EED0071u ? 0 : 20));
+     }
+     int st = 0;
+@@ -152,6 +172,9 @@ int main(void)
+     st = round_in_child(1);
+     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0,
+           "spu_lockline_lock_resident: the fault resolves before the lock, the pager maps, the section reads its data (status 0x%X)", st);
++    st = round_in_child(2);
++    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0,
++          "retry: a page unmapped between the touch and the lock is touched again with the lock dropped; the pager maps it twice (status 0x%X)", st);
+     {   /* No area armed for the range: plain lock, no touch. */
+         spu_lockline_lock_resident(SCRATCH, 128);
+         spu_lockline_unlock();
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index e5c7773..576dd06 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -3968,6 +3968,27 @@ struct cb_slot_owner {
+ };
+ static thread_local cb_slot_owner t_cb_slot;
+ 
++/* A host thread's identity for the guest callbacks it runs (patch 0072):
++ * 0x7FFF0000 plus a number of its own, as the Windows build takes from the
++ * host thread id. Every host thread used to run them as 0x7FFF0000, so two of
++ * them (a demuxer's and a decoder's callback threads) looked like one owner to
++ * the guest's lwmutexes. */
++#ifndef _WIN32
++#include <pthread.h>
++static uint64_t ppu_host_cb_thread_id(void)
++{
++    static std::atomic<uint32_t> s_next{0};
++    static thread_local uint32_t t_id = 0;
++    if (!t_id) {
++        t_id = 1u + (s_next.fetch_add(1, std::memory_order_relaxed) % 0xFFFEu);
++        char name[64] = "";
++        pthread_getname_np(pthread_self(), name, sizeof name);
++        fprintf(stderr, "[ppu] host thread '%s' runs guest callbacks as thread 0x%X\n", name, 0x7FFF0000u | t_id);
++    }
++    return 0x7FFF0000ull | t_id;
++}
++#endif
++
+ static uint32_t ppu_cb_stack_sp(const ppu_context* active)
+ {
+     static PPU_THREAD_LOCAL uint32_t s_lo = 0, s_hi = 0;
+@@ -4051,7 +4072,7 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
+     ctx.thread_id = saved_active ? saved_active->thread_id
+                                  : (0x7FFF0000ull | (GetCurrentThreadId() & 0xFFFFu));
+ #else
+-    ctx.thread_id = saved_active ? saved_active->thread_id : 0x7FFF0000ull;
++    ctx.thread_id = saved_active ? saved_active->thread_id : ppu_host_cb_thread_id();
+ #endif
+     g_active_ctx = &ctx;
+     fn(&ctx);
+@@ -4088,7 +4109,7 @@ extern "C" uint64_t ppu_guest_call_ct(uint32_t code, uint32_t toc,
+     ctx.thread_id = saved_active ? saved_active->thread_id
+                                  : (0x7FFF0000ull | (GetCurrentThreadId() & 0xFFFFu));
+ #else
+-    ctx.thread_id = saved_active ? saved_active->thread_id : 0x7FFF0000ull;
++    ctx.thread_id = saved_active ? saved_active->thread_id : ppu_host_cb_thread_id();
+ #endif
+     g_active_ctx = &ctx;
+     fn(&ctx);
+diff --git a/runtime/ppu/ppu_sysprx.cpp b/runtime/ppu/ppu_sysprx.cpp
+index 963c1d2..50e059f 100644
+--- a/runtime/ppu/ppu_sysprx.cpp
++++ b/runtime/ppu/ppu_sysprx.cpp
+@@ -288,7 +288,16 @@ static void sys_lwmutex_lock(ppu_context* ctx)
+                     (unsigned long long)ctx->thread_id, lwm, h, held, vm_read32(lwm + LWM_OWNER)); fflush(stderr); }
+             ppu_thread_note_block(ctx->thread_id);
+             long long _blk_start = lwm_trace() ? lwm_now_us() : 0;
+-            if (!lwm_acquire(sl0, timeout_us)) {   /* honor the timeout: ETIMEDOUT, no acquire */
++            /* An infinite wait says who it waits for every 10 s (patch 0072):
++             * a lock held for good is otherwise invisible in the log. */
++            int _got = 0;
++            if (!timeout_us) {
++                for (unsigned _w = 1; !(_got = lwm_acquire(sl0, 10000000ull)); _w++)
++                    fprintf(stderr, "[LWM-STUCK] tid=0x%llX waits %u s for lwmutex 0x%08X: owner 0x%X, recursion %u\n",
++                            (unsigned long long)ctx->thread_id, _w * 10u, lwm,
++                            vm_read32(lwm + LWM_OWNER), vm_read32(lwm + LWM_RECUR));
++            }
++            if (!_got && !lwm_acquire(sl0, timeout_us)) {   /* honor the timeout: ETIMEDOUT, no acquire */
+                 if (lwm_trace()) fprintf(stderr, "[LWM-CONVOY] tid=%llu TIMED-OUT on lwm=0x%08X after %lldus (ETIMEDOUT, retry)\n",
+                     (unsigned long long)ctx->thread_id, lwm, lwm_now_us() - _blk_start);
+                 ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Bu;

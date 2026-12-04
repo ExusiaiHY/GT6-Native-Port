@@ -1,0 +1,320 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] cellSaveData: file operations commit no guest pages; bytes
+ move through a host buffer
+
+Upstream: not yet submitted; written to be upstreamed (generic, no title names)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0073)
+
+What: the funcFile path committed the title's whole file buffer
+(fileBufSize, 16 MB for some titles) before each READ or WRITE, so that
+fread/fwrite could hand guest pages to the kernel. Inside an area with lv2
+page-fault notification (sys_mmapper_enable_page_fault_notification) that
+made pages readable and writable with nothing mapped: the title's pager was
+never told, and data it later placed in those pages (a file region it binds
+there) read back as zeros. Gran Turismo 6 loads its save into a 16 MB buffer
+in its paged heap, and its car database, bound later to part of the same
+range, then reads as "not a database" (SQLite 26), so no car code resolves.
+Now nothing is committed: a READ reads the file into a host buffer and copies
+the bytes read into the title's buffer; a WRITE copies the bytes to write
+out of it into a host buffer first. The copies are ordinary accesses, so a
+page with nothing mapped faults as any guest access does: to the title's
+pager inside a page-fault area, to the VM's demand commit elsewhere. Only the
+pages of the bytes moved are touched (lv2's copy writes only those).
+
+Test: libs/system/tests/test_savedata_no_commit.c, run by
+tools/test_savedata_no_commit.py: a guest window that is inaccessible until
+a stand-in pager maps the faulting page; dispatch_func_file touches no page
+of a 16 MB buffer, a 100-byte READ faults in one page and leaves the rest
+inaccessible, a 70,000-byte WRITE commits nothing. Four of its checks fail
+on the old code.
+
+Behaviour reference: RPCS3's cellSaveData file operations go through
+lv2_file::op_read/op_write (Emu/Cell/lv2/sys_fs.cpp), which outside its
+always-mapped regions move the bytes through an intermediate host buffer
+and copy them into guest memory on the calling PPU thread, where an access
+to an unmapped page of a page-fault area raises the notification
+(Utilities/Thread.cpp); read only, nothing copied.
+
+diff --git a/libs/system/cellSaveData.c b/libs/system/cellSaveData.c
+index 51525e0..91100d6 100644
+--- a/libs/system/cellSaveData.c
++++ b/libs/system/cellSaveData.c
+@@ -284,9 +284,15 @@ static s32 dispatch_func_file(uint32_t func_opd, uint32_t* userdata_ea,
+     out->fileSize = vm_read32(set_ea + 36);
+     out->fileBufSize = vm_read32(set_ea + 40);
+     out->fileBuf = buffer ? vm_base + buffer : NULL;
+-    /* fread/fwrite on fileBuf go through the kernel, which cannot fault in a
+-     * demand-committed guest page (see sys_fs_read). Commit it first. */
+-    if (buffer && out->fileBufSize) vm_commit(buffer, out->fileBufSize);
++    /* fileBuf is not committed here. It used to be (vm_commit of the whole
++     * fileBufSize, 16 MB for some titles), so fread/fwrite could hand guest
++     * pages to the kernel; but inside an area with lv2 page-fault notification
++     * that made pages accessible behind the title's pager, which then never
++     * filled them, and data it placed there later read as zeros (Gran
++     * Turismo 6's car database, after a load). process_file_op now moves the
++     * bytes it transfers, and only those, through a host buffer with ordinary
++     * user-mode copies, so a page with nothing mapped faults as any guest
++     * access does (to the pager, or the VM's demand commit). */
+     return marshal_cbresult_read_result(cb_ea);
+ }
+ 
+@@ -716,9 +722,15 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
+         }
+         size_t read_size = (size_t)set->fileSize;
+         if (read_size > set->fileBufSize) read_size = set->fileBufSize;
+-        size_t got = fread(set->fileBuf, 1, read_size, fp);
++        /* Through a host buffer: the kernel never writes guest pages, and the
++         * copy into the title's buffer touches only the bytes read. */
++        uint8_t* tmp = read_size ? (uint8_t*)malloc(read_size) : NULL;
++        if (read_size && !tmp) { fclose(fp); return CELL_SAVEDATA_ERROR_ACCESS_ERROR; }
++        size_t got = read_size ? fread(tmp, 1, read_size, fp) : 0;
+         int failed = ferror(fp);
+         if (fclose(fp) != 0) failed = 1;
++        if (got) memcpy(set->fileBuf, tmp, got);
++        free(tmp);
+         return failed ? CELL_SAVEDATA_ERROR_ACCESS_ERROR : (s32)got;
+     }
+ 
+@@ -748,7 +760,13 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
+         }
+         size_t write_size = (size_t)set->fileSize;
+         if (write_size > set->fileBufSize) write_size = set->fileBufSize;
+-        size_t wrote = fwrite(set->fileBuf, 1, write_size, fp);
++        /* Through a host buffer, as for a read: the copy out of the title's
++         * buffer is an ordinary access, and the kernel sees host memory only. */
++        uint8_t* tmp = write_size ? (uint8_t*)malloc(write_size) : NULL;
++        if (write_size && !tmp) { fclose(fp); return CELL_SAVEDATA_ERROR_ACCESS_ERROR; }
++        if (write_size) memcpy(tmp, set->fileBuf, write_size);
++        size_t wrote = write_size ? fwrite(tmp, 1, write_size, fp) : 0;
++        free(tmp);
+         int failed = wrote != write_size;
+         if (fclose(fp) != 0) failed = 1;
+         if (!failed && set->fileType == CELL_SAVEDATA_FILETYPE_SECUREFILE)
+diff --git a/libs/system/tests/test_savedata_no_commit.c b/libs/system/tests/test_savedata_no_commit.c
+new file mode 100644
+index 00000000..d3dfc4c1
+--- /dev/null
++++ b/libs/system/tests/test_savedata_no_commit.c
+@@ -0,0 +1,152 @@
++/*
++ * cellSaveData's file operations must not make guest pages accessible behind
++ * the title's back. The funcFile path used to commit the whole fileBufSize
++ * (16 MB for some titles) before the operation; inside an area with lv2
++ * page-fault notification that left pages readable with nothing mapped, the
++ * title's pager was never told, and data it placed there later read as zeros.
++ *
++ * Here a guest window is inaccessible and a fault handler stands in for the
++ * pager (it maps the faulting 64 KB page and records it). A READ of 100 bytes
++ * into a 16 MB buffer and a WRITE of 70,000 bytes must touch only the pages of
++ * the bytes they move; dispatch_func_file must touch none.
++ *
++ * Built and run by tools/test_savedata_no_commit.py, which passes a scratch
++ * directory (the save root) as argv[1] and removes it afterwards.
++ */
++#include "../cellSaveData.c"
++#include <signal.h>
++#include <sys/mman.h>
++#include <unistd.h>
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*)) { (void)nid; (void)name; (void)fn; }
++ps3_guest_caller_fn g_ps3_guest_caller;
++
++#define VM_SIZE   0x3000000u
++#define WIN_LO    0x1000000u    /* the "paged" window: inaccessible until faulted */
++#define WIN_HI    0x3000000u
++#define PAGE      0x10000u
++static int s_faults[(WIN_HI - WIN_LO) / PAGE];
++
++static void on_fault(int sig, siginfo_t* si, void* uc)
++{
++    (void)uc;
++    uintptr_t a = (uintptr_t)si->si_addr;
++    if (a >= (uintptr_t)vm_base + WIN_LO && a < (uintptr_t)vm_base + WIN_HI) {
++        uint32_t ea = (uint32_t)(a - (uintptr_t)vm_base) & ~(PAGE - 1u);
++        mprotect(vm_base + ea, PAGE, PROT_READ | PROT_WRITE);   /* the pager maps it */
++        s_faults[(ea - WIN_LO) / PAGE]++;
++        return;
++    }
++    signal(sig, SIG_DFL);
++}
++
++/* Accessible to the host? A write(2) from the page fails with EFAULT if not. */
++static int accessible(uint32_t ea)
++{
++    int fd[2]; char b[8];
++    if (pipe(fd)) return -1;
++    ssize_t w = write(fd[1], vm_base + ea, 8);
++    if (w == 8) { ssize_t r = read(fd[0], b, 8); (void)r; }
++    close(fd[0]); close(fd[1]);
++    return w == 8;
++}
++
++static int s_failed;
++static void check(int ok, const char* what)
++{
++    printf("%s: %s\n", ok ? "ok  " : "FAIL", what);
++    if (!ok) s_failed++;
++}
++
++static int faulted_pages(void)
++{
++    int n = 0;
++    for (unsigned i = 0; i < sizeof s_faults / sizeof *s_faults; i++) n += s_faults[i] != 0;
++    return n;
++}
++
++#define FILE_OPD 0x900u
++static u32 s_op, s_size, s_bufsize, s_buf;
++static void guest_callback(u32 opd, u64 cb, u64 get, u64 set,
++                           u64 a, u64 b, u64 c, u64 d, u64 e)
++{
++    (void)opd; (void)get; (void)a; (void)b; (void)c; (void)d; (void)e;
++    vm_write32((u32)set + 0, s_op);
++    vm_write32((u32)set + 8, CELL_SAVEDATA_FILETYPE_NORMALFILE);
++    vm_write32((u32)set + 28, 0x300);          /* fileName */
++    vm_write32((u32)set + 32, 0);              /* fileOffset */
++    vm_write32((u32)set + 36, s_size);
++    vm_write32((u32)set + 40, s_bufsize);
++    vm_write32((u32)set + 44, s_buf);
++    vm_write32((u32)cb, CELL_SAVEDATA_CBRESULT_OK_NEXT);
++}
++
++int main(int argc, char** argv)
++{
++    if (argc < 2) { puts("FAIL: usage: test_savedata_no_commit SCRATCH_DIR"); return 1; }
++    vm_base = mmap(NULL, VM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (vm_base == MAP_FAILED) { puts("FAIL: mmap"); return 1; }
++    mprotect(vm_base + WIN_LO, WIN_HI - WIN_LO, PROT_NONE);
++    struct sigaction sa; memset(&sa, 0, sizeof sa);
++    sa.sa_sigaction = on_fault; sa.sa_flags = SA_SIGINFO;
++    sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
++    if (cellSaveData_set_scratch_region(0x100000, 0x20000) != CELL_OK) { puts("FAIL: scratch region"); return 1; }
++    strcpy((char*)vm_base + 0x300, "DATA.BIN");
++    g_ps3_guest_caller = guest_callback;
++
++    /* A save folder holding a 100-byte file. */
++    char path[1200];
++    snprintf(path, sizeof path, "%s/DATA.BIN", argv[1]);
++    FILE* f = fopen(path, "wb");
++    if (!f) { puts("FAIL: cannot create the save file"); return 1; }
++    for (int i = 0; i < 100; i++) fputc(0x40 + i, f);
++    fclose(f);
++
++    /* READ 100 bytes into a 16 MB buffer at the start of the window. */
++    uint32_t ud = 0;
++    CellSaveDataFileSet set;
++    s_op = CELL_SAVEDATA_FILEOP_READ; s_size = 100; s_bufsize = 0x1000000; s_buf = WIN_LO;
++    s32 cb = dispatch_func_file(FILE_OPD, &ud, 0, &set);
++    check(cb == CELL_SAVEDATA_CBRESULT_OK_NEXT, "funcFile asks for a read");
++    check(faulted_pages() == 0 && accessible(WIN_LO) == 0 && accessible(WIN_LO + 0x800000) == 0,
++          "dispatch_func_file leaves the 16 MB buffer's pages untouched (nothing committed)");
++    s32 got = process_file_op(argv[1], &set);
++    int same = 1;
++    for (int i = 0; i < 100; i++) same &= vm_base[WIN_LO + i] == (uint8_t)(0x40 + i);
++    check(got == 100 && same, "the read delivers the file's 100 bytes");
++    check(s_faults[0] == 1 && faulted_pages() == 1,
++          "the read faults in the one page it writes, as a guest access would");
++    check(accessible(WIN_LO + PAGE) == 0 && accessible(WIN_LO + 0xFF0000) == 0,
++          "the rest of the 16 MB buffer stays inaccessible");
++
++    /* WRITE 70,000 bytes (two pages) from a buffer the title has filled. */
++    const uint32_t wb = WIN_LO + 0x1000000;
++    for (uint32_t i = 0; i < 70000; i++) vm_base[wb + i] = (uint8_t)(i * 7u);   /* faults 2 pages */
++    memset(s_faults, 0, sizeof s_faults);
++    s_op = CELL_SAVEDATA_FILEOP_WRITE; s_size = 70000; s_bufsize = 0x1000000; s_buf = wb;
++    cb = dispatch_func_file(FILE_OPD, &ud, 0, &set);
++    s32 wrote = process_file_op(argv[1], &set);
++    check(wrote == 70000, "the write reports 70,000 bytes");
++    f = fopen(path, "rb");
++    int ok = f != NULL;
++    for (uint32_t i = 0; ok && i < 70000; i++) ok = fgetc(f) == (int)(uint8_t)(i * 7u);
++    if (f) { ok = ok && fgetc(f) == EOF; fclose(f); }
++    check(ok, "the file holds exactly the buffer's 70,000 bytes");
++    check(faulted_pages() == 0 && accessible(wb + 2 * PAGE) == 0,
++          "the write commits nothing past the bytes it reads");
++    remove(path);
++
++    munmap(vm_base, VM_SIZE);
++    if (s_failed) { printf("FAIL (%d failed)\n", s_failed); return 1; }
++    puts("PASS (0 failed)");
++    return 0;
++}
+diff --git a/tools/test_savedata_no_commit.py b/tools/test_savedata_no_commit.py
+new file mode 100755
+index 00000000..e5aee523
+--- /dev/null
++++ b/tools/test_savedata_no_commit.py
+@@ -0,0 +1,63 @@
++#!/usr/bin/env python3
++"""cellSaveData's file operations commit no guest pages.
++
++The funcFile path committed the whole fileBufSize before a READ or WRITE so
++that fread/fwrite could hand guest pages to the kernel. Inside an area with
++lv2 page-fault notification that made pages accessible behind the title's
++pager, which never filled them (Gran Turismo 6 then read its car database as
++zeros after a load). Now the bytes go through a host buffer with ordinary
++copies. libs/system/tests/test_savedata_no_commit.c checks that a READ and a
++WRITE touch only the pages of the bytes they move, and that
++dispatch_func_file touches none.
++
++It needs a host C compiler (under CI=1 a missing one fails instead of
++skipping) and a POSIX host (mmap, sigaction).
++
++Usage:
++    python3 tools/test_savedata_no_commit.py
++"""
++
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++
++TOOLS = os.path.dirname(os.path.abspath(__file__))
++ROOT = os.path.dirname(TOOLS)
++SOURCE = os.path.join(ROOT, "libs", "system", "tests", "test_savedata_no_commit.c")
++
++
++def _cc():
++    return (shutil.which(os.environ.get("CC", "cc")) or shutil.which("clang")
++            or shutil.which("gcc"))
++
++
++def main():
++    if os.name == "nt":
++        print("SKIP: the fixture is POSIX; run on macOS/Linux")
++        return 0
++    cc = _cc()
++    if cc is None:
++        if os.environ.get("CI"):
++            print("FAIL: no C compiler found")
++            return 1
++        print("skip test_savedata_no_commit.c: no C compiler")
++        return 0
++    with tempfile.TemporaryDirectory() as td:
++        exe = os.path.join(td, "test_savedata_no_commit")
++        r = subprocess.run([cc, "-std=gnu17", "-w", "-I" + os.path.join(ROOT, "include"),
++                            "-o", exe, SOURCE], capture_output=True, text=True)
++        if r.returncode != 0:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-4000:])
++            return 1
++        saves = os.path.join(td, "saves")
++        os.mkdir(saves)
++        r = subprocess.run([exe, saves], capture_output=True, text=True, timeout=60)
++        print("\n".join(l for l in r.stdout.splitlines() if not l.startswith("[cellSaveData]")))
++        return r.returncode
++
++
++if __name__ == "__main__":
++    sys.exit(main())

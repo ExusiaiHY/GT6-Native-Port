@@ -1,0 +1,381 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] rsx: border textures always from guest memory; linear border
+ chains at the pitch; engine PUT counters reset
+
+Upstream: not yet submitted; written to be upstreamed (generic, no title names
+in the code paths)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0076)
+
+What (review of 0075/0076):
+- A border texture (SET_TEXTURE_FORMAT bit 3 clear) keeps its image one or
+  four texels in from its address and a cube's faces at the padded stride.
+  The engine's surface paths (a surface at the address, a rectangle inside a
+  surface, six surfaces as cube faces) read from a surface's top-left at the
+  plain stride, so the same binding could read differently from frame to
+  frame as a surface went stale. A border texture is now always decoded from
+  guest memory with the border layout, after the colour surface at or round
+  its address is stored there (pass dump source 'B'); a surface that cannot
+  be stored leaves guest memory as it is ('G').
+- A linear border texture keeps the pitch register's row pitch at every level
+  of its chain (h + 2 rows each), and its cube faces follow each other without
+  the 128-byte alignment of swizzled layers, as the reference lays them out
+  (RPCS3 TextureUtils.cpp, padded-row branch; behaviour only). Plain linear
+  chains are unchanged (levels below 0 packed, faces aligned).
+- The engine's display-buffer PUT ranges and counts (0076) are reset at init,
+  and shutdown stops the observer.
+- The rsx_texture_layout.h note on wide texels no longer quotes the reference.
+
+Test: libs/video/tests/test_texture_border.c (tools/test_texture_border.py):
+a 4x2 FP16 and a 2x2 FP32 image's word order, level 1 of a swizzled border
+chain, a linear border chain's level offsets, pitch, face stride (704 bytes,
+unaligned) and level-1 decode. test_color_feedback_engine.c: a border texture
+inside a drawn surface is stored and decoded with the border ('B'), not read
+as the surface's rectangle; bit 3 set keeps the old path; DXT1 and a volume
+with bit 3 clear keep the plain layout; a border texture in plain memory is a
+guest upload with the border layout. The engine fixtures in
+test_color_feedback_engine.c and test_depth24_rounding.c now set bit 3
+(BORDER_COLOR), as titles do for ordinary textures.
+---
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 3c4ce0a9..502297f9 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -3110,6 +3110,26 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+             for (u32 k = 0; k < n_targets; k++) if (target_slots[k] == at) own = 1;
+             if (!own) sampled = (int)at;
+         }
++        /* A border texture (FORMAT bit 3 clear) keeps its image one or four
++         * texels in from its address (RSX_TEX_LAYOUT_BORDER), and a cube's
++         * faces at the padded stride; the surface paths below read a surface
++         * from its top-left and gather cube faces at the plain stride. So it
++         * is always decoded from guest memory with the border layout, after
++         * the colour surface at or round its address is stored there (D114);
++         * a surface that cannot be stored leaves guest memory as it is. */
++        if (t.border_texels && !compressed && !(t.dimension == 3 && !t.cubemap)) {
++            int src = sampled;
++            if (src < 0 && !own) { u32 rx = 0, ry = 0; src = eng_surface_containing(&t, &rx, &ry); }
++            if (src >= 0) {
++                eng_take_guest_writes_for_read((u32)src);
++                if (!eng_surface_to_guest((u32)src)) src = -1;
++            }
++            textures[u] = eng_texture_slot(t.location, t.offset, t.format | RSX_TEX_LAYOUT_BORDER,
++                                           t.width, t.height, t.mipmaps, t.pitch,
++                                           (int)t.cubemap, t.remap & 0xFFFFu, 1u);
++            s_bind_src[u] = src >= 0 ? 'B' : 'G';
++            continue;
++        }
+         /* The depth at this address, when it was written after any colour
+          * there: a depth-only pass names its zeta as a colour target too. */
+         int zsrc = -1;
+@@ -4344,6 +4364,9 @@ int rsx_draw_engine_init(u32 width, u32 height)
+     sink.immediate_vertex = sink_immediate_vertex;
+     sink.flip             = sink_flip;
+     rsx_dispatch_init(&g.rsx, &sink);
++    /* A fresh engine counts from nothing: no ranges, no PUTs (D113). */
++    memset(s_db_range, 0, sizeof s_db_range);
++    memset(s_db_puts, 0, sizeof s_db_puts);
+     g_gcm_spu_put_observer = eng_note_spu_put;
+     g.ready = 1;
+     /* Display buffers the title registered before the backend came up. */
+@@ -4356,6 +4379,9 @@ int rsx_draw_engine_init(u32 width, u32 height)
+ void rsx_draw_engine_shutdown(void)
+ {
+     if (!g.be) return;
++    /* Stop counting SPU PUTs for an engine that is going away (D113). */
++    if (g_gcm_spu_put_observer == eng_note_spu_put) g_gcm_spu_put_observer = 0;
++    memset(s_db_range, 0, sizeof s_db_range);
+     if (g.ready && g.be->submit_and_wait)
+         g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_SHUTDOWN);
+     for (u32 i = 0; i < g.n_textures; i++)
+diff --git a/libs/video/rsx_texture_layout.c b/libs/video/rsx_texture_layout.c
+index 9ce78c2f..97ed304b 100644
+--- a/libs/video/rsx_texture_layout.c
++++ b/libs/video/rsx_texture_layout.c
+@@ -143,6 +143,13 @@ void rsx_texture_layout_pitched(u32 rsx_fmt, u32 w, u32 h, u32 pitch,
+     out->face_bytes = out->row_bytes * (out->compressed ? out->rows : out->src_h);
+ }
+ 
++int rsx_texture_linear_border(u32 rsx_fmt)
++{
++    const u32 base = rsx_fmt & 0x9Fu;
++    return (rsx_fmt & RSX_TEX_LAYOUT_BORDER) && (rsx_fmt & 0x20u) &&
++           base != 0x86u && base != 0x87u && base != 0x88u;
++}
++
+ u32 rsx_texture_mip_chain(u32 rsx_fmt, u32 w, u32 h, u32 levels, u32 pitch,
+                           rsx_tex_level* out)
+ {
+@@ -155,8 +162,14 @@ u32 rsx_texture_mip_chain(u32 rsx_fmt, u32 w, u32 h, u32 levels, u32 pitch,
+         rsx_tex_level* lv = &out[n];
+         lv->w = mw; lv->h = mh; lv->offset = off;
+         /* Only level 0 has a pitch register; the rest are packed at their own
+-         * width, as the live draw engine's texture_source_span walks them. */
+-        rsx_texture_layout_pitched(rsx_fmt, mw, mh, n == 0 ? pitch : 0, &lv->tl);
++         * width, as the live draw engine's texture_source_span walks them.
++         * A linear border texture keeps the register's pitch at every level
++         * (rows h + 2 apart at it), as the reference lays it out (RPCS3
++         * TextureUtils.cpp, the padded-row branch; D114). Whether plain linear
++         * levels do the same is open (BACKLOG). */
++        rsx_texture_layout_pitched(rsx_fmt, mw, mh,
++                                   (n == 0 || rsx_texture_linear_border(rsx_fmt)) ? pitch : 0,
++                                   &lv->tl);
+         off += lv->tl.face_bytes;
+         n++;
+         if (mw == 1 && mh == 1) break;   /* no level below 1x1 */
+@@ -173,6 +186,9 @@ u32 rsx_texture_cube_face_stride(u32 rsx_fmt, u32 w, u32 h, u32 levels,
+     const u32 n = rsx_texture_mip_chain(rsx_fmt, w, h, levels, pitch, lv);
+     if (!n) return 0;
+     const u32 total = lv[n - 1].offset + lv[n - 1].tl.face_bytes;
++    /* A linear border texture's faces follow each other unaligned; the
++     * 128-byte alignment is the swizzled layers' (the reference's rule, D114). */
++    if (rsx_texture_linear_border(rsx_fmt)) return total;
+     return (total + 127u) & ~127u;
+ }
+ 
+diff --git a/libs/video/rsx_texture_layout.h b/libs/video/rsx_texture_layout.h
+index baa6949a..4d3d70db 100644
+--- a/libs/video/rsx_texture_layout.h
++++ b/libs/video/rsx_texture_layout.h
+@@ -82,6 +82,11 @@ typedef struct {
+  * 16x16, 0x3000 bytes, where the image without the border would be 0xC00. */
+ #define RSX_TEX_LAYOUT_BORDER 0x100u
+ 
++/* A linear (LN) border texture of a non-compressed format: every level of its
++ * chain is at the pitch register's row pitch, h + 2 rows, and its cube faces
++ * follow each other without the 128-byte alignment (D114). */
++int rsx_texture_linear_border(u32 rsx_fmt);
++
+ /* Classify `rsx_fmt` (the NV4097 SET_TEXTURE_FORMAT byte) at `w` x `h`.
+  *
+  * `swizzled` is set when the LN bit (0x20) is clear, the format is not
+@@ -182,9 +187,9 @@ u32 rsx_log2_ceil(u32 v);
+  *
+  * A swizzled texel wider than 4 bytes (W16_Z16_Y16_X16_FLOAT, W32_Z32_Y32_X32_
+  * FLOAT) is stored as 2 or 4 32-bit words, each swizzled as a texel of an image
+- * 2 or 4 times as wide (RPCS3 TextureUtils.cpp: "Maximum block size on RSX is 4
+- * bytes. Wider blocks are stored as multiple texels."), so its words are not
+- * contiguous unless the image is one texel high. A border texture is read from
++ * 2 or 4 times as wide: the RSX swizzles nothing larger than a 32-bit unit
++ * (behaviour as RPCS3's TextureUtils.cpp models it), so a texel's words are
++ * not contiguous unless the image is one texel high. A border texture is read from
+  * its image at (border, border) inside the stored rectangle.
+  *
+  * Output is always tightly packed within each row, so a backend only supplies
+diff --git a/libs/video/tests/test_color_feedback_engine.c b/libs/video/tests/test_color_feedback_engine.c
+index e4b2a56d..74697960 100644
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -33,7 +33,7 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+  up();fail_copy=1;draw_triangle();T(copies==1&&!stub.n_draw,"failed copy rejects and no emitted draw");down();
+  up();fail_view=1;draw_triangle();T(copies==1&&!stub.n_draw,"failed view rejects and no emitted draw");down();
+  up();draw_triangle();prior=snapshot_seen;m(M_SURFACE_CLIP_H,128<<16);m(M_COLOR_A_PITCH,512);m(M_TEX_UNIT+0x18,(128<<16)|256);m(0x1840,512);draw_triangle();T(copies==2&&!stub.alive[prior]&&stub.n_draw==2,"resize releases copied target before replacement");down();
+- rejection(M_SURFACE_FORMAT,0x143);rejection(M_SURFACE_FORMAT,0x248);rejection(M_TEX_UNIT+0x18,(128<<16)|256);rejection(0x1840,512);rejection(0x1840,2048);rejection(M_TEX_UNIT+4,1|(2<<4)|(0x85<<8)|(1<<16));rejection(M_TEX_UNIT+4,1|(1<<4)|(0xA5<<8)|(1<<16));rejection(M_TEX_UNIT+4,1|(2<<4)|(0xA5<<8)|(2<<16));rejection(M_TEX_UNIT+4,1|4|(2<<4)|(0xA5<<8)|(1<<16));rejection(M_TEX_UNIT+4,1|(2<<4)|(0xAC<<8)|(1<<16));rejection(0x1840,1024|(2<<20));
++ rejection(M_SURFACE_FORMAT,0x143);rejection(M_SURFACE_FORMAT,0x248);rejection(M_TEX_UNIT+0x18,(128<<16)|256);rejection(0x1840,512);rejection(0x1840,2048);rejection(M_TEX_UNIT+4,1|TEX_BORDER_COLOR|(2<<4)|(0x85<<8)|(1<<16));rejection(M_TEX_UNIT+4,1|TEX_BORDER_COLOR|(1<<4)|(0xA5<<8)|(1<<16));rejection(M_TEX_UNIT+4,1|TEX_BORDER_COLOR|(2<<4)|(0xA5<<8)|(2<<16));rejection(M_TEX_UNIT+4,1|4|TEX_BORDER_COLOR|(2<<4)|(0xA5<<8)|(1<<16));rejection(M_TEX_UNIT+4,1|TEX_BORDER_COLOR|(2<<4)|(0xAC<<8)|(1<<16));rejection(0x1840,1024|(2<<20));
+  /* Direct production binding: two referenced units share one per-draw copy. */
+  up();u32 targets[4];u32 nt=eng_current_target_set(targets);for(u32 a=0;a<0x20;a+=4)m(M_TEX_UNIT+0x20+a,rsx_dsp_reg(&g.rsx,M_TEX_UNIT+a));m(0x1844,1024);u32 tx[16]={0};rsx_be_sampler_desc ss[16]={0};T(sink_bind_textures(targets,nt,ENG_INVALID,3,tx,ss)==3&&copies==1&&tx[0]==tx[1],"two units reuse one immutable copy in a draw");memset(tx,0,sizeof tx);T(sink_bind_textures(targets,nt,ENG_INVALID,0,tx,ss)==0&&copies==1,"unused enabled units make no copy");down();
+  /* Each owned MRT gets its own immutable image. */
+@@ -41,11 +41,11 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+  up();feedback_backend.surface_view=NULL;draw_triangle();T(copies==1&&stub.n_draw==1&&stub.bound_tex[0]==snapshot_seen,"absent view allows identity copy");down();
+  up();feedback_backend.surface_view=NULL;m(M_TEX_UNIT+0x10,0xAA6C);draw_triangle();T(copies==1&&!stub.n_draw,"absent remap view rejects instead of silently changing channels");down();
+  /* A compressed texture over the current target is memory, not feedback. */
+- up();m(M_TEX_UNIT+4,1|(2<<4)|(0xA6<<8)|(1<<16));m(M_TEX_UNIT+0x18,(16<<16)|16);draw_triangle();T(copies==0&&stub.n_draw==1,"DXT1 at the target's offset uploads from memory instead of dropping the draw");down();
++ up();m(M_TEX_UNIT+4,1|TEX_BORDER_COLOR|(2<<4)|(0xA6<<8)|(1<<16));m(M_TEX_UNIT+0x18,(16<<16)|16);draw_triangle();T(copies==0&&stub.n_draw==1,"DXT1 at the target's offset uploads from memory instead of dropping the draw");down();
+  /* Independently newer depth at the same address keeps its established route. */
+- up();nt=eng_current_target_set(targets);u32 zs=eng_zdepth_get(RSX_LOCATION_LOCAL,0x40000,256,256);g.zdepths[zs].depth_serial=2;g.zdepths[zs].had_write=1;g.zdepths[zs].snapshot_valid=0;m(M_TEX_UNIT+4,1|(2<<4)|(0xB0<<8)|(1<<16));memset(tx,0,sizeof tx);T(sink_bind_textures(targets,nt,ENG_INVALID,1,tx,ss)==1&&copies==0&&stub.n_depth_snapshot==1,"newer depth wins over own color metadata");down();
++ up();nt=eng_current_target_set(targets);u32 zs=eng_zdepth_get(RSX_LOCATION_LOCAL,0x40000,256,256);g.zdepths[zs].depth_serial=2;g.zdepths[zs].had_write=1;g.zdepths[zs].snapshot_valid=0;m(M_TEX_UNIT+4,1|TEX_BORDER_COLOR|(2<<4)|(0xB0<<8)|(1<<16));memset(tx,0,sizeof tx);T(sink_bind_textures(targets,nt,ENG_INVALID,1,tx,ss)==1&&copies==0&&stub.n_depth_snapshot==1,"newer depth wins over own color metadata");down();
+  /* The zeta is canvas-sized; the snapshot covers only the texture's region. */
+- up();nt=eng_current_target_set(targets);zs=eng_zdepth_get(RSX_LOCATION_LOCAL,0x40000,256,256);g.zdepths[zs].depth_serial=2;g.zdepths[zs].had_write=1;g.zdepths[zs].snapshot_valid=0;m(M_TEX_UNIT+4,1|(2<<4)|(0xB0<<8)|(1<<16));m(M_TEX_UNIT+0x18,(128<<16)|160);memset(tx,0,sizeof tx);T(g.zdepths[zs].w>128&&sink_bind_textures(targets,nt,ENG_INVALID,1,tx,ss)==1&&stub.snapshot_w==128&&stub.snapshot_h==160,"depth snapshot cropped to the sampled texture");down();
++ up();nt=eng_current_target_set(targets);zs=eng_zdepth_get(RSX_LOCATION_LOCAL,0x40000,256,256);g.zdepths[zs].depth_serial=2;g.zdepths[zs].had_write=1;g.zdepths[zs].snapshot_valid=0;m(M_TEX_UNIT+4,1|TEX_BORDER_COLOR|(2<<4)|(0xB0<<8)|(1<<16));m(M_TEX_UNIT+0x18,(128<<16)|160);memset(tx,0,sizeof tx);T(g.zdepths[zs].w>128&&sink_bind_textures(targets,nt,ENG_INVALID,1,tx,ss)==1&&stub.snapshot_w==128&&stub.snapshot_h==160,"depth snapshot cropped to the sampled texture");down();
+  /* Full physical layouts and matching formats, without reinterpretation. */
+  const rsx_be_format f[]={RSX_BE_FMT_R8G8B8A8,RSX_BE_FMT_R16G16B16A16F,RSX_BE_FMT_R32G32B32A32F,RSX_BE_FMT_R32F};const u32 b[]={0xA5,0xBA,0xBB,0xBC},bp[]={4,8,16,4};for(unsigned i=0;i<4;i++){const u32 cf[4]={8,11,12,13};rsx_dsp_surface sf={.color_format=cf[i],.raster_type=1};eng_surface s={.w=128,.h=64,.fmt=f[i],.pitch=128*bp[i]};rsx_dsp_texture t={.format=b[i],.dimension=2,.width=128,.height=64,.mipmaps=1,.pitch=128*bp[i],.depth=1};T(eng_color_feedback_compatible(&s,&t,&sf),"compatible integer/float full physical layout");t.width=64;T(!eng_color_feedback_compatible(&s,&t,&sf),"logical width must not replace AA physical width");t.width=128;s.pitch=t.pitch=0;T(eng_color_feedback_compatible(&s,&t,&sf),"zero pitch means matching packed rows");s.pitch=t.pitch=128*bp[i]+64;T(eng_color_feedback_compatible(&s,&t,&sf),"matching padded pitch supported");}
+  /* A smaller texture at the target's own address and pitch reads the target's top-left
+@@ -80,10 +80,10 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+   * 64x32 FP16 tile at row 16, column 0; an RGBA8 texture there does not read it; and of two
+   * surfaces holding the address the innermost wins. */
+  {up();feedback_backend.color_snapshot_region=snap_region;m(M_SURFACE_FORMAT,0x14B);m(M_TEX_UNIT+0x00,0xA0000);draw_triangle();T(stub.n_draw==1,"the FP16 surface is drawn");u32 tr[4];eng_current_target_set(tr);const u32 fp16=g.surfaces[tr[0]].handle;m(M_COLOR_A_OFFSET,0x90000);region_copies=0;
+-  m(M_TEX_UNIT+0x00,0x40000+16*1024);m(M_TEX_UNIT+4,1|(2<<4)|(0xBA<<8)|(1<<16));m(M_TEX_UNIT+0x18,(64<<16)|32);draw_triangle();
++  m(M_TEX_UNIT+0x00,0x40000+16*1024);m(M_TEX_UNIT+4,1|TEX_BORDER_COLOR|(2<<4)|(0xBA<<8)|(1<<16));m(M_TEX_UNIT+0x18,(64<<16)|32);draw_triangle();
+   T(region_copies==1&&region_src==fp16&&region_x==0&&region_y==16&&region_w==64&&region_h==32&&s_bind_src[0]=='i',"an FP16 tile at a row of an FP16 surface binds that rectangle");
+   m(M_TEX_UNIT+0x18,(129<<16)|32);draw_triangle();T(region_copies==1&&s_bind_src[0]=='G',"an FP16 tile wider than the pitch holds is a guest upload");
+-  m(M_TEX_UNIT+0x18,(64<<16)|32);m(M_TEX_UNIT+4,1|(2<<4)|(0xA5<<8)|(1<<16));draw_triangle();T(region_copies==1&&s_bind_src[0]=='G',"an RGBA8 texture inside an FP16 surface is a guest upload");down();}
++  m(M_TEX_UNIT+0x18,(64<<16)|32);m(M_TEX_UNIT+4,1|TEX_BORDER_COLOR|(2<<4)|(0xA5<<8)|(1<<16));draw_triangle();T(region_copies==1&&s_bind_src[0]=='G',"an RGBA8 texture inside an FP16 surface is a guest upload");down();}
+  {up();feedback_backend.color_snapshot_region=snap_region;draw_triangle();m(M_COLOR_A_OFFSET,0x48000);draw_triangle();u32 tr[4];eng_current_target_set(tr);const u32 second=g.surfaces[tr[0]].handle;m(M_COLOR_A_OFFSET,0x90000);region_copies=0;
+   m(M_TEX_UNIT+0x00,0x48000+8*1024+4*4);m(M_TEX_UNIT+0x18,(64<<16)|32);draw_triangle();
+   T(region_copies==1&&region_src==second&&region_x==4&&region_y==8,"of two surfaces holding the address the innermost is read");down();}
+@@ -105,7 +105,7 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+   m(M_TEX_UNIT+0x00,0x40000);draw_triangle();
+   T(stub.n_draw==2&&s_bind_src[0]=='S'&&stub.bound_tex[0]==hr,"an RGBA8 read there takes the RGBA8 surface, not the FP16 target nor the older depth");
+   u32 xb=0,yy=0;T(eng_surface_at(RSX_LOCATION_LOCAL,0x40000,1024,&xb,&yy,RSX_BE_FMT_NONE)==fp16,"a transfer takes the surface written last (FP16)");
+-  m(M_TEX_UNIT+4,1|(2<<4)|(0xBA<<8)|(1<<16));m(M_SURFACE_FORMAT,0x148);eng_current_target_set(tr);
++  m(M_TEX_UNIT+4,1|TEX_BORDER_COLOR|(2<<4)|(0xBA<<8)|(1<<16));m(M_SURFACE_FORMAT,0x148);eng_current_target_set(tr);
+   T(tr[0]==rgba&&g.surfaces[rgba].handle==hr&&stub.alive[hf],"switching back finds the first surface again, and the FP16 one stays");
+   draw_triangle();T(stub.n_draw==3&&s_bind_src[0]=='S'&&stub.bound_tex[0]==hf,"an FP16 read takes the FP16 surface while the RGBA8 one is the target");
+   T(eng_surface_at(RSX_LOCATION_LOCAL,0x40000,1024,&xb,&yy,RSX_BE_FMT_NONE)==rgba,"a transfer takes the surface written last (RGBA8)");
+@@ -150,6 +150,22 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+   /* The texture unit moves off the display buffer first: 0x50000 lies inside its rows, so a
+    * read of it would take this write (0069). */
+   bind_texture_unit(RSX_LOCATION_LOCAL,0xC0000);m(M_COLOR_A_OFFSET,0x50000);eng_current_target_set(tr);memset(vm_base+GUEST_LOCAL_EA+0x50000u+48u*1024u+96u*4u,0x7F,8);draw_triangle();T(g_written.n==2,"a surface that is not a display buffer is not reloaded");down();}
++#define tex_layout_flag(off) ({int _r=-1;for(u32 _i=0;_i<g.n_textures;_i++)if(g.textures[_i].offset==(off)){_r=(g.textures[_i].format&RSX_TEX_LAYOUT_BORDER)?1:0;break;}_r;})
++ /* Border textures (D112, D114): FORMAT bit 3 clear keys a guest upload with
++  * RSX_TEX_LAYOUT_BORDER; DXT and volumes keep the plain layout; a border texture inside a
++  * colour surface is not read from the surface's top-left (i) but stored to guest memory and
++  * decoded with its border (B); with bit 3 set the same binding reads the rectangle (i). */
++ {up();feedback_backend.color_snapshot_region=snap_region;draw_triangle();m(M_COLOR_A_OFFSET,0x90000);region_copies=0;
++  m(M_TEX_UNIT+0x00,0x40000+16*1024);m(M_TEX_UNIT+4,1|(2<<4)|(0xA5<<8)|(1<<16));m(M_TEX_UNIT+0x18,(64<<16)|32);m(0x1840,1024);draw_triangle();
++  T(s_bind_src[0]=='B'&&region_copies==0&&tex_layout_flag(0x40000+16*1024)==1,"a border texture inside a drawn surface is stored and decoded with its border");
++  m(M_TEX_UNIT+4,1|TEX_BORDER_COLOR|(2<<4)|(0xA5<<8)|(1<<16));draw_triangle();
++  T(s_bind_src[0]!='B'&&tex_layout_flag(0x40000+16*1024)==1,"with bit 3 set the binding does not take the border path");
++  m(M_TEX_UNIT+0x00,0xC0000);m(M_TEX_UNIT+4,1|(2<<4)|(0x86<<8)|(1<<16));m(M_TEX_UNIT+0x18,(16<<16)|16);m(0x1840,0);draw_triangle();
++  T(s_bind_src[0]=='G'&&tex_layout_flag(0xC0000)==0,"DXT1 with bit 3 clear keeps the plain layout");
++  m(M_TEX_UNIT+0x00,0xC8000);m(M_TEX_UNIT+4,1|(3<<4)|(0xA5<<8)|(1<<16));m(M_TEX_UNIT+0x18,(4<<16)|4);m(0x1840,(2u<<20)|16);draw_triangle();
++  T(tex_layout_flag(0xC8000)==0,"a volume with bit 3 clear keeps the plain layout");
++  m(M_TEX_UNIT+0x00,0xD0000);m(M_TEX_UNIT+4,1|(2<<4)|(0xA5<<8)|(1<<16));m(M_TEX_UNIT+0x18,(4<<16)|4);m(0x1840,24);draw_triangle();
++  T(s_bind_src[0]=='G'&&tex_layout_flag(0xD0000)==1,"a border texture in plain memory is a guest upload with the border layout");down();}
+ #define PUT(ea,n) do{if(g_gcm_spu_put_observer)g_gcm_spu_put_observer((ea),(n));}while(0)
+  /* An SPU PUT into a display buffer is a write even when it carries the bytes already there
+   * (D113): GT6's SPU puts the same paused picture every frame while the RSX draws the
+@@ -201,7 +217,7 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+  {up();feedback_backend.color_snapshot_cube=snap_cube;m(M_SURFACE_CLIP_H,32u<<16);m(M_SURFACE_CLIP_V,32u<<16);m(M_COLOR_A_PITCH,128);m(M_TEX_UNIT+0x00,0xA0000);u32 h[6];
+   for(u32 f=0;f<6;f++){m(M_COLOR_A_OFFSET,0x40000+f*0x1000);draw_triangle();u32 tr[4];eng_current_target_set(tr);h[f]=g.surfaces[tr[0]].handle;}
+   m(M_COLOR_A_OFFSET,0x90000);m(M_SURFACE_CLIP_H,256u<<16);m(M_SURFACE_CLIP_V,256u<<16);m(M_COLOR_A_PITCH,1024);
+-  m(M_TEX_UNIT+0x00,0x40000);m(M_TEX_UNIT+4,1|4|(2<<4)|(0xA5<<8)|(1<<16));m(M_TEX_UNIT+0x18,(32<<16)|32);m(0x1840,128);cube_copies=0;draw_triangle();
++  m(M_TEX_UNIT+0x00,0x40000);m(M_TEX_UNIT+4,1|4|TEX_BORDER_COLOR|(2<<4)|(0xA5<<8)|(1<<16));m(M_TEX_UNIT+0x18,(32<<16)|32);m(0x1840,128);cube_copies=0;draw_triangle();
+   T(cube_copies==1&&!memcmp(cube_faces,h,sizeof h)&&cube_w==32&&cube_fw==32&&s_bind_src[0]=='C'&&g.reads_cube==1,"a cube of six colour surfaces binds one cube copy of the faces in order");
+   m(M_TEX_UNIT+0x00,0x40000+0x1000);draw_triangle();T(cube_copies==1&&s_bind_src[0]=='G',"a cube with a face missing is a guest upload, not a 2D surface");
+   feedback_backend.color_snapshot_cube=NULL;m(M_TEX_UNIT+0x00,0x40000);draw_triangle();T(cube_copies==1&&s_bind_src[0]=='G',"without the backend call the cube is a guest upload");down();}
+diff --git a/libs/video/tests/test_depth24_rounding.c b/libs/video/tests/test_depth24_rounding.c
+index a60e387a..416a6cd8 100644
+--- a/libs/video/tests/test_depth24_rounding.c
++++ b/libs/video/tests/test_depth24_rounding.c
+@@ -73,7 +73,7 @@ static void packing_case(u32 bpp)
+     m(M_ZETA_OFFSET,ZETA_OFFSET);m(M_ZETA_PITCH,PACK_PITCH);m(M_COLOR_A_OFFSET,0x90000u);
+     u8* guest=vm_base+GUEST_LOCAL_EA+ZETA_OFFSET;memset(guest-16,0xA6,PACK_PITCH*3+16);
+     bind_texture_unit(RSX_LOCATION_LOCAL,ZETA_OFFSET);m(M_TEX_UNIT+0x18,(PACK_W<<16)|PACK_H);m(0x1840,PACK_PITCH);
+-    if(bpp==2)m(M_TEX_UNIT+0x04,1u|(2u<<4)|(0xB2u<<8)|(1u<<16));
++    if(bpp==2)m(M_TEX_UNIT+0x04,1u|(1u<<3)|(2u<<4)|(0xB2u<<8)|(1u<<16));
+     changed=0;draw_triangle();const u32 cached=stub.bound_tex[0];
+     CHECK(cached && stub.n_depth_readback==0,"alias texture is cached before any depth write");
+     for(int pass=0;pass<2;pass++){
+diff --git a/libs/video/tests/test_texture_border.c b/libs/video/tests/test_texture_border.c
+index df2f7164..6c2b6b87 100644
+--- a/libs/video/tests/test_texture_border.c
++++ b/libs/video/tests/test_texture_border.c
+@@ -214,6 +214,106 @@ static void test_decode_argb_plain(void)
+     CHECK_EQ(bad, 0);
+ }
+ 
++/* Wide texels in a non-square image: a 4x2 FP16 image is a grid of 8x2 words
++ * (word (x * 2 + j, y)), not a transpose of the texel order. */
++static void test_decode_wide_nonsquare(void)
++{
++    unsigned char src[4 * 2 * 8];
++    for (unsigned i = 0; i < 16; i++) { put_be16(src + i * 4, i); put_be16(src + i * 4 + 2, 200 + i); }
++    rsx_tex_layout tl;
++    rsx_texture_layout(FMT_W16, 4, 2, &tl);
++    unsigned char dst[4 * 2 * 8];
++    rsx_texture_decode(dst, tl.dst_row_bytes, src, 4, 2, &tl, 0);
++    int bad = 0;
++    for (unsigned y = 0; y < 2; y++)
++        for (unsigned x = 0; x < 4; x++)
++            for (unsigned j = 0; j < 2; j++)
++                if (get_le16(dst + (y * 4 + x) * 8 + j * 4) != morton(x * 2 + j, y, 3, 1)) bad++;
++    CHECK_EQ(bad, 0);
++}
++
++/* W32_Z32_Y32_X32_FLOAT (16 bytes, four words): a 2x2 image is a grid of 8x2
++ * words, texel (x, y)'s word j at word (x * 4 + j, y). Each 32-bit component
++ * comes out little-endian. */
++#define FMT_W32 0x9Bu
++static unsigned get_le32(const unsigned char* p) { return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24); }
++static void test_decode_fp32_swizzle(void)
++{
++    unsigned char src[2 * 2 * 16];
++    for (unsigned i = 0; i < 16; i++) {   /* word i holds i, big-endian */
++        src[i * 4] = 0; src[i * 4 + 1] = 0; src[i * 4 + 2] = 0; src[i * 4 + 3] = (unsigned char)i;
++    }
++    rsx_tex_layout tl;
++    rsx_texture_layout(FMT_W32, 2, 2, &tl);
++    unsigned char dst[2 * 2 * 16];
++    rsx_texture_decode(dst, tl.dst_row_bytes, src, 2, 2, &tl, 0);
++    int bad = 0;
++    for (unsigned y = 0; y < 2; y++)
++        for (unsigned x = 0; x < 2; x++)
++            for (unsigned j = 0; j < 4; j++)
++                if (get_le32(dst + (y * 2 + x) * 16 + j * 4) != morton(x * 4 + j, y, 3, 1)) bad++;
++    CHECK_EQ(bad, 0);
++}
++
++/* Level 1 of a swizzled FP16 border chain: a 4x4 image in its own 16x16 face
++ * at offset 2048, at (4, 4). */
++static void test_decode_border_mip1(void)
++{
++    static unsigned char src[2 * 16 * 16 * 8];
++    memset(src, 0xFF, sizeof src);
++    unsigned char* l1 = src + 2048;
++    for (unsigned y = 0; y < 4; y++)
++        for (unsigned x = 0; x < 4; x++)
++            for (unsigned j = 0; j < 2; j++) {
++                unsigned char* w = l1 + morton((x + 4) * 2 + j, y + 4, 5, 4) * 4u;
++                put_be16(w, j ? 3u : x); put_be16(w + 2, j ? 5u : y);
++            }
++    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
++    CHECK_EQ(rsx_texture_mip_chain(FMT_W16 | RSX_TEX_LAYOUT_BORDER, 8, 8, 2, 0, lv), 2);
++    unsigned char dst[4 * 4 * 8];
++    rsx_texture_decode(dst, lv[1].tl.dst_row_bytes, src + lv[1].offset, 4, 4, &lv[1].tl, 0);
++    int bad = 0;
++    for (unsigned y = 0; y < 4; y++)
++        for (unsigned x = 0; x < 4; x++) {
++            const unsigned char* t = dst + (y * 4 + x) * 8;
++            if (get_le16(t) != x || get_le16(t + 2) != y || get_le16(t + 4) != 3 || get_le16(t + 6) != 5) bad++;
++        }
++    CHECK_EQ(bad, 0);
++}
++
++/* A linear border chain keeps the pitch at every level, h + 2 rows each, and a
++ * cube's faces are not 128-byte aligned: 8x8 A8R8G8B8 at pitch 44 is
++ * 44 * 10 + 44 * 6 = 704 bytes a face. Level 1's image starts a row and a
++ * texel in. */
++static void test_linear_border_chain(void)
++{
++    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
++    const unsigned fmt = FMT_A8R8G8B8 | LN | RSX_TEX_LAYOUT_BORDER;
++    CHECK_EQ(rsx_texture_mip_chain(fmt, 8, 8, 2, 44, lv), 2);
++    CHECK_EQ(lv[1].offset, 440);
++    CHECK_EQ(lv[1].tl.row_bytes, 44);
++    CHECK_EQ(lv[1].tl.face_bytes, 44 * 6);
++    CHECK_EQ(rsx_texture_cube_face_stride(fmt, 8, 8, 2, 44), 704);
++    /* Without the border the old rules stand: level 1 packed, faces aligned. */
++    CHECK_EQ(rsx_texture_cube_face_stride(FMT_A8R8G8B8 | LN, 8, 8, 2, 44), (352 + 64 + 127) & ~127u);
++    static unsigned char src[704];
++    memset(src, 0xEE, sizeof src);
++    for (unsigned y = 0; y < 4; y++)
++        for (unsigned x = 0; x < 4; x++) {
++            unsigned char* p = src + 440 + (y + 1) * 44 + (x + 1) * 4;
++            p[0] = 0xFF; p[1] = (unsigned char)x; p[2] = (unsigned char)y; p[3] = 0x77;
++        }
++    unsigned char dst[4 * 4 * 4];
++    rsx_texture_decode(dst, lv[1].tl.dst_row_bytes, src + lv[1].offset, 4, 4, &lv[1].tl, 0);
++    int bad = 0;
++    for (unsigned y = 0; y < 4; y++)
++        for (unsigned x = 0; x < 4; x++) {
++            const unsigned char* t = dst + (y * 4 + x) * 4;
++            if (t[0] != x || t[1] != y || t[2] != 0x77 || t[3] != 0xFF) bad++;
++        }
++    CHECK_EQ(bad, 0);
++}
++
+ int main(void)
+ {
+     test_layout_sizes();
+@@ -222,6 +322,10 @@ int main(void)
+     test_decode_linear_border();
+     test_decode_argb_border();
+     test_decode_argb_plain();
++    test_decode_wide_nonsquare();
++    test_decode_fp32_swizzle();
++    test_decode_border_mip1();
++    test_linear_border_chain();
+     if (g_fail) { printf("%d check(s) failed\n", g_fail); return 1; }
+     printf("test_texture_border: all checks passed\n");
+     return 0;

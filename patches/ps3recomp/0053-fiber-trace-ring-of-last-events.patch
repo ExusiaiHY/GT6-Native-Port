@@ -1,0 +1,608 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] cellFiber: PS3_FIBER_TRACE=<n> keeps the last n events in a
+ ring, written at exit and on SIGUSR1
+
+Upstream: not yet submitted; written to be upstreamed (generic)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0052)
+
+What: 0050's fiber trace printed the first 4000 events, so a hang after
+minutes of normal fiber traffic was never in it. Now PS3_FIBER_TRACE=<n>
+keeps the last n events in memory (libs/spurs/trace_ring.c, a generic
+last-N-lines ring with one lock, numbered lines) and writes them to stderr,
+oldest first, between "trace begin" and "trace end" lines, when the process
+exits normally and each time it gets SIGUSR1 (POSIX; the handler writes one
+byte to a pipe and a thread of the ring's own dumps, so a dump is a whole,
+consistent cut and the process goes on). The ring opens at the first fiber
+context call; 0 or unset is off, with no handler installed. =1 keeps
+0050's meaning, "on", as the last 4000 events. n is capped at 200,000
+lines (about 50 MB), so a mistyped n cannot take gigabytes.
+Reference: none needed (logging only).
+Tests: tools/test_trace_ring.py (new): 10 events into a ring of 4 keep the
+last 4 in order; fewer than n are all kept; a SIGUSR1 dump is complete and
+repeatable, also while another thread adds events; a normal exit dumps;
+the setting's size (trace_ring_lines_for: unset, 0 and junk off, =1 the
+last 4000, =999999999 clamped to 200,000).
+tools/test_cellfiber_ppu.py and tests/fiber_switch build trace_ring.c too.
+diff --git a/libs/spurs/cellFiber.c b/libs/spurs/cellFiber.c
+index 09ef2f1d..54009cdc 100644
+--- a/libs/spurs/cellFiber.c
++++ b/libs/spurs/cellFiber.c
+@@ -22,6 +22,7 @@
+ #endif
+ 
+ #include "cellFiber.h"
++#include "trace_ring.h"
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_write32, vm_memset: guest EA -> host */
+ #include "../../runtime/syscalls/sys_ppu_thread.h"   /* ppu_context, g_ppu_thread_entry_trampoline */
+ #include <setjmp.h>
+@@ -775,20 +776,30 @@ static void xctx_join_thread(XCtx* c)
+ #endif
+ }
+ 
+-/* PS3_FIBER_TRACE=1: one stderr line per context Run, Switch, ReturnToThread
+- * and return of a Run (the first 4000), with the guest thread and LR, for a
+- * title whose context is never resumed. */
++/* PS3_FIBER_TRACE=<n>: one line per context Run, Switch, ReturnToThread and
++ * return of a Run, with the guest thread and LR, kept in a ring of the last n
++ * (trace_ring.h) and written to stderr at exit or on SIGUSR1, for a title
++ * whose context is never resumed (the hang is at the end of the trace). */
+ static int xtrace_on(void)
+ {
+     static int on = -1;
+-    if (on < 0) { const char* e = getenv("PS3_FIBER_TRACE"); on = (e && *e && *e != '0'); }
++    if (on < 0) {
++        /* =1 keeps 0050's meaning, "on": the last 4000 events (0050 printed the first 4000). */
++        const unsigned long n = trace_ring_lines_for(getenv("PS3_FIBER_TRACE"));
++        on = n > 0 && trace_ring_open((unsigned)n,
++                                      stderr, "cellFiber") == 0;
++        if (on)
++            fprintf(stderr, "[cellFiber] PS3_FIBER_TRACE: keeping the last %lu events; written at exit"
++#ifndef _WIN32
++                            " and on SIGUSR1"
++#endif
++                            "\n", n);
++    }
+     return on;
+ }
+ static void xtrace(const char* what, u32 ctx_ea, s32 v)
+ {
+-    static int n;
+-    if (!xtrace_on() || n >= 4000) return;
+-    n++;
++    if (!xtrace_on()) return;
+     const ppu_context* a = g_active_ctx;
+     /* The guest callers above the import: each frame's back chain (r1 + 0)
+      * and the LR its caller saved (back chain + 16). */
+@@ -802,9 +813,9 @@ static void xtrace(const char* what, u32 ctx_ea, s32 v)
+             sp = back;
+         }
+     }
+-    fprintf(stderr, "[cellFiber] %s ctx=0x%08X v=%d thread=0x%llX lr=0x%08X < 0x%08X < 0x%08X < 0x%08X < 0x%08X\n",
+-            what, ctx_ea, (int)v, a ? (unsigned long long)a->thread_id : 0ull, a ? (u32)a->lr : 0u,
+-            up[0], up[1], up[2], up[3]);
++    trace_ring_addf("%s ctx=0x%08X v=%d thread=0x%llX lr=0x%08X < 0x%08X < 0x%08X < 0x%08X < 0x%08X",
++                    what, ctx_ea, (int)v, a ? (unsigned long long)a->thread_id : 0ull, a ? (u32)a->lr : 0u,
++                    up[0], up[1], up[2], up[3]);
+ }
+ 
+ int ps3_fiber_context_host_threads(void)
+diff --git a/libs/spurs/tests/test_trace_ring.c b/libs/spurs/tests/test_trace_ring.c
+new file mode 100644
+index 00000000..ae53d5a1
+--- /dev/null
++++ b/libs/spurs/tests/test_trace_ring.c
+@@ -0,0 +1,171 @@
++/*
++ * ps3recomp - libs/spurs/tests/test_trace_ring.c
++ *
++ * The last-N-lines ring (libs/spurs/trace_ring.c) behind PS3_FIBER_TRACE=<n>. One case per run (argv[1]):
++ *   keeps_last_n         10 lines into a ring of 4: a dump shows lines 7-10, in order, between begin and end.
++ *   fewer_than_n         3 lines into a ring of 4: all three, nothing else.
++ *   signal_dump_complete 10 lines into a ring of 4, then SIGUSR1: the process goes on, and the dump that follows is
++ *                        the same complete block; a second signal dumps again.
++ *   signal_under_load    a thread adds lines without pause while the main thread sends 20 SIGUSR1: every dump block
++ *                        has its begin, exactly 4 whole lines with consecutive numbers, and its end.
++ *   lines_for            the size a setting asks for: unset, 0 and junk none, 1 the last 4000 ("on", 0050), 2000
++ *                        itself, and 999999999 clamped to TRACE_RING_MAX_LINES.
++ *   exit_dump            10 lines into a ring of 4 and return from main: the runner checks stdout for the dump.
++ *
++ * A failure is reported by exit code (never abort), so a failed case leaves no crash report.
++ */
++#include "../trace_ring.h"
++
++#include <pthread.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++static int fails;
++#define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
++
++static FILE* g_out;
++
++static char* slurp(size_t* len)
++{
++    fflush(g_out);
++    long n = ftell(g_out);
++    char* b = (char*)calloc((size_t)n + 1, 1);
++    rewind(g_out);
++    size_t got = fread(b, 1, (size_t)n, g_out);
++    fseek(g_out, 0, SEEK_END);
++    *len = got;
++    return b;
++}
++
++static void add_n(int from, int to)
++{
++    for (int i = from; i <= to; i++) trace_ring_addf("event %d", i);
++}
++
++/* Checks one dump block at *p (advancing it): begin, `kept` lines numbered first..first+kept-1 whose text is
++ * "event <seq>" when `texts` is set, end. Returns the first number, or 0 on a malformed block. */
++static unsigned long long check_block(char** p, unsigned kept, int texts)
++{
++    char* s = *p;
++    unsigned k = 0; unsigned long long total = 0;
++    if (sscanf(s, "[t] trace begin: last %u of %llu events\n", &k, &total) != 2) { CHECK(0, "no begin line at: %.60s", s); return 0; }
++    CHECK(k == kept, "block keeps %u, want %u", k, kept);
++    s = strchr(s, '\n') + 1;
++    unsigned long long first = 0, prev = 0;
++    for (unsigned i = 0; i < k; i++) {
++        unsigned long long q = 0; int ev = -1;
++        char* nl = strchr(s, '\n');
++        if (!nl) { CHECK(0, "line %u cut off", i); return 0; }
++        int m = sscanf(s, "[t] #%llu event %d", &q, &ev);
++        CHECK(m == 2, "line %u malformed: %.*s", i, (int)(nl - s), s);
++        if (i == 0) first = q; else CHECK(q == prev + 1, "line %u numbered %llu after %llu", i, q, prev);
++        if (texts) CHECK((unsigned long long)ev == q, "line %llu says event %d", q, ev);
++        prev = q;
++        s = nl + 1;
++    }
++    CHECK(total >= k && prev == total, "last line %llu, total %llu", prev, total);
++    unsigned e = 0;
++    CHECK(sscanf(s, "[t] trace end: %u events\n", &e) == 1 && e == k, "no end line at: %.60s", s);
++    char* nl = strchr(s, '\n');
++    *p = nl ? nl + 1 : s + strlen(s);
++    return first;
++}
++
++static int wait_dumps(unsigned long long n)
++{
++    for (int i = 0; i < 500; i++) {   /* 5 s */
++        if (trace_ring_dumps() >= n) return 1;
++        struct timespec ts = {0, 10 * 1000 * 1000};
++        nanosleep(&ts, NULL);
++    }
++    return 0;
++}
++
++static volatile int g_stop;
++static void* adder(void* arg)
++{
++    (void)arg;
++    int i = 1;
++    while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) trace_ring_addf("event %d", i++);
++    return NULL;
++}
++
++int main(int argc, char** argv)
++{
++    const char* c = argc > 1 ? argv[1] : "";
++    if (!strcmp(c, "lines_for")) {
++        CHECK(trace_ring_lines_for(NULL) == 0, "unset");
++        CHECK(trace_ring_lines_for("") == 0 && trace_ring_lines_for("0") == 0 && trace_ring_lines_for("x") == 0, "none");
++        CHECK(trace_ring_lines_for("1") == 4000u, "=1 is %u", trace_ring_lines_for("1"));
++        CHECK(trace_ring_lines_for("2000") == 2000u, "=2000");
++        CHECK(trace_ring_lines_for("999999999") == TRACE_RING_MAX_LINES, "clamp is %u", trace_ring_lines_for("999999999"));
++        printf("%s: %s\n", c, fails ? "FAILED" : "ok");
++        return fails ? 1 : 0;
++    }
++    if (!strcmp(c, "exit_dump")) {
++        CHECK(trace_ring_open(4, stdout, "t") == 0, "open");
++        add_n(1, 10);
++        return fails ? 1 : 0;   /* the runner reads the atexit dump on stdout */
++    }
++    g_out = tmpfile();
++    if (!g_out) { printf("FAIL: no tmpfile\n"); return 1; }
++    CHECK(!trace_ring_is_open(), "open before trace_ring_open");
++    trace_ring_add("dropped while closed");
++    CHECK(trace_ring_open(4, g_out, "t") == 0, "open");
++    CHECK(trace_ring_added() == 0, "a line added while closed was kept");
++    size_t len; char* b; char* p;
++
++    if (!strcmp(c, "keeps_last_n")) {
++        add_n(1, 10);
++        trace_ring_dump();
++        b = slurp(&len); p = b;
++        CHECK(check_block(&p, 4, 1) == 7, "first kept line is not 7");
++        CHECK(*p == '\0', "extra output: %s", p);
++        CHECK(strstr(b, "#6 ") == NULL, "line 6 still kept");
++    } else if (!strcmp(c, "fewer_than_n")) {
++        add_n(1, 3);
++        trace_ring_dump();
++        b = slurp(&len); p = b;
++        CHECK(check_block(&p, 3, 1) == 1, "first line is not 1");
++        CHECK(*p == '\0', "extra output: %s", p);
++    } else if (!strcmp(c, "signal_dump_complete")) {
++        add_n(1, 10);
++        CHECK(kill(getpid(), SIGUSR1) == 0, "kill");
++        CHECK(wait_dumps(1), "no dump within 5 s of SIGUSR1");
++        add_n(11, 11);
++        CHECK(kill(getpid(), SIGUSR1) == 0, "kill");
++        CHECK(wait_dumps(2), "no second dump");
++        b = slurp(&len); p = b;
++        CHECK(check_block(&p, 4, 1) == 7, "first dump does not start at 7");
++        CHECK(check_block(&p, 4, 1) == 8, "second dump does not start at 8");
++        CHECK(*p == '\0', "extra output: %s", p);
++    } else if (!strcmp(c, "signal_under_load")) {
++        pthread_t t;
++        pthread_create(&t, NULL, adder, NULL);
++        for (int w = 0; w < 5000 && trace_ring_added() < 100; w++) { struct timespec ts = {0, 1000 * 1000}; nanosleep(&ts, NULL); }
++        CHECK(trace_ring_added() >= 100, "the adder thread's lines are not kept");
++        for (int i = 1; i <= 20; i++) {
++            kill(getpid(), SIGUSR1);
++            CHECK(wait_dumps((unsigned long long)i), "dump %d missing", i);
++        }
++        __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
++        pthread_join(t, NULL);
++        b = slurp(&len); p = b;
++        unsigned long long last = 0;
++        for (int i = 0; i < 20 && *p; i++) {
++            unsigned long long f = check_block(&p, 4, 1);
++            CHECK(f >= last, "dump %d starts at %llu, before %llu", i, f, last);
++            last = f;
++        }
++        CHECK(*p == '\0', "extra output after 20 dumps");
++    } else {
++        printf("FAIL: unknown case '%s'\n", c);
++        return 2;
++    }
++    printf("%s: %s\n", c, fails ? "FAILED" : "ok");
++    return fails ? 1 : 0;
++}
+diff --git a/libs/spurs/trace_ring.c b/libs/spurs/trace_ring.c
+new file mode 100644
+index 00000000..6571edfb
+--- /dev/null
++++ b/libs/spurs/trace_ring.c
+@@ -0,0 +1,178 @@
++/*
++ * ps3recomp - libs/spurs/trace_ring.c
++ *
++ * The last-N-lines ring (see trace_ring.h). One lock guards the slots; adds copy their line into the next slot and
++ * dumps copy all of them out under the same lock, so a dump is always a consistent cut: every line whole, in order,
++ * none missing between the first and the last shown.
++ *
++ * SIGUSR1: the handler writes one byte to a pipe; a dumper thread blocked on the pipe's other end does the dump. The
++ * handler itself takes no lock and calls nothing that is not async-signal-safe.
++ */
++#include "trace_ring.h"
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++
++#ifdef _WIN32
++#include <windows.h>
++static SRWLOCK s_lock = SRWLOCK_INIT;
++#define RLOCK()   AcquireSRWLockExclusive(&s_lock)
++#define RUNLOCK() ReleaseSRWLockExclusive(&s_lock)
++#else
++#include <errno.h>
++#include <pthread.h>
++#include <signal.h>
++#include <unistd.h>
++static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
++#define RLOCK()   pthread_mutex_lock(&s_lock)
++#define RUNLOCK() pthread_mutex_unlock(&s_lock)
++#endif
++
++typedef struct {
++    unsigned long long seq;            /* 1-based number of the line */
++    char text[TRACE_RING_LINE_MAX];
++} Slot;
++
++static Slot*              s_slots;     /* NULL while closed */
++static unsigned           s_cap;
++static unsigned long long s_added;     /* lines added; the next one is s_added + 1 */
++static unsigned long long s_dumps;
++static FILE*              s_out;
++static char               s_tag[32];
++static volatile int       s_open;
++
++int trace_ring_is_open(void) { return __atomic_load_n(&s_open, __ATOMIC_ACQUIRE); }
++
++unsigned long long trace_ring_dumps(void)
++{
++    RLOCK();
++    const unsigned long long n = s_dumps;
++    RUNLOCK();
++    return n;
++}
++
++unsigned long long trace_ring_added(void)
++{
++    RLOCK();
++    const unsigned long long n = s_added;
++    RUNLOCK();
++    return n;
++}
++
++void trace_ring_add(const char* line)
++{
++    if (!trace_ring_is_open() || !line) return;
++    RLOCK();
++    Slot* s = &s_slots[s_added % s_cap];
++    s->seq = ++s_added;
++    size_t n = strlen(line);
++    while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) n--;
++    if (n > TRACE_RING_LINE_MAX - 1) n = TRACE_RING_LINE_MAX - 1;
++    memcpy(s->text, line, n);
++    s->text[n] = '\0';
++    RUNLOCK();
++}
++
++void trace_ring_addf(const char* fmt, ...)
++{
++    if (!trace_ring_is_open()) return;
++    char buf[TRACE_RING_LINE_MAX];
++    va_list ap;
++    va_start(ap, fmt);
++    vsnprintf(buf, sizeof buf, fmt, ap);
++    va_end(ap);
++    trace_ring_add(buf);
++}
++
++void trace_ring_dump(void)
++{
++    if (!trace_ring_is_open()) return;
++    RLOCK();
++    const unsigned long long total = s_added;
++    const unsigned kept = total < s_cap ? (unsigned)total : s_cap;
++    fprintf(s_out, "[%s] trace begin: last %u of %llu events\n", s_tag, kept, total);
++    for (unsigned long long q = total - kept; q < total; q++) {
++        const Slot* s = &s_slots[q % s_cap];
++        fprintf(s_out, "[%s] #%llu %s\n", s_tag, s->seq, s->text);
++    }
++    fprintf(s_out, "[%s] trace end: %u events\n", s_tag, kept);
++    fflush(s_out);
++    s_dumps++;
++    RUNLOCK();
++}
++
++static void at_exit_dump(void) { trace_ring_dump(); }
++
++#ifndef _WIN32
++static int s_pipe[2] = {-1, -1};
++
++static void on_usr1(int sig)
++{
++    (void)sig;
++    const int saved = errno;
++    const char b = 1;
++    ssize_t r = write(s_pipe[1], &b, 1);   /* async-signal-safe; a full pipe only drops a duplicate request */
++    (void)r;
++    errno = saved;
++}
++
++static void* dumper(void* arg)
++{
++    (void)arg;
++    for (;;) {
++        char b;
++        const ssize_t r = read(s_pipe[0], &b, 1);
++        if (r == 1) trace_ring_dump();
++        else if (r < 0 && errno == EINTR) continue;
++        else return NULL;
++    }
++}
++
++static void start_signal_dump(void)
++{
++    if (pipe(s_pipe) != 0) return;
++    pthread_t t;
++    pthread_attr_t a;
++    pthread_attr_init(&a);
++    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
++    if (pthread_create(&t, &a, dumper, NULL) != 0) { pthread_attr_destroy(&a); return; }
++    pthread_attr_destroy(&a);
++    struct sigaction sa;
++    memset(&sa, 0, sizeof sa);
++    sa.sa_handler = on_usr1;
++    sigemptyset(&sa.sa_mask);
++    sa.sa_flags = SA_RESTART;
++    sigaction(SIGUSR1, &sa, NULL);
++}
++#endif
++
++int trace_ring_open(unsigned n, FILE* out, const char* tag)
++{
++    if (trace_ring_is_open()) return 0;
++    if (n < 1) n = 1;
++    if (n > TRACE_RING_MAX_LINES) n = TRACE_RING_MAX_LINES;
++    Slot* slots = (Slot*)calloc(n, sizeof(Slot));
++    if (!slots) return -1;
++    RLOCK();
++    if (s_slots) { RUNLOCK(); free(slots); return 0; }   /* another thread opened it first */
++    s_slots = slots;
++    s_cap = n;
++    s_added = 0;
++    s_out = out ? out : stderr;
++    snprintf(s_tag, sizeof s_tag, "%s", tag && *tag ? tag : "trace");
++    __atomic_store_n(&s_open, 1, __ATOMIC_RELEASE);
++    RUNLOCK();
++    atexit(at_exit_dump);
++#ifndef _WIN32
++    start_signal_dump();
++#endif
++    return 0;
++}
++
++unsigned trace_ring_lines_for(const char* setting)
++{
++    const unsigned long v = setting ? strtoul(setting, NULL, 10) : 0ul;
++    if (v == 1ul) return TRACE_RING_ON_LINES;
++    return v > TRACE_RING_MAX_LINES ? TRACE_RING_MAX_LINES : (unsigned)v;
++}
+diff --git a/libs/spurs/trace_ring.h b/libs/spurs/trace_ring.h
+new file mode 100644
+index 00000000..e9d9c2a9
+--- /dev/null
++++ b/libs/spurs/trace_ring.h
+@@ -0,0 +1,60 @@
++/*
++ * ps3recomp - libs/spurs/trace_ring.h
++ *
++ * A process-wide ring of the last N diagnostic lines, for a trace whose interesting part is the end (a hang after
++ * hours of normal events). Lines are kept in memory, numbered from 1 in the order they were added, and written out,
++ * oldest first, between a "begin" and an "end" line:
++ *   - when the process exits normally (atexit);
++ *   - on SIGUSR1 (POSIX), by a thread of the ring's own, so a dump never shows a line half-copied and the signal
++ *     handler does nothing but write one byte to a pipe. The process keeps running; each signal dumps again.
++ *
++ * Used by cellFiber's PS3_FIBER_TRACE=<n>. Off (no memory, no signal handler) until trace_ring_open is called.
++ */
++#ifndef PS3RECOMP_TRACE_RING_H
++#define PS3RECOMP_TRACE_RING_H
++
++#include <stdio.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Longest line kept (longer lines are cut, still ending in a newline). */
++#define TRACE_RING_LINE_MAX 240u
++/* Largest ring accepted; a bigger n is clamped to it. 200,000 slots of 248 bytes are about 50 MB: ample for the
++ * events before a hang, and a mistyped n cannot take gigabytes of a game process's memory. */
++#define TRACE_RING_MAX_LINES 200000u
++
++/* Opens the ring with room for n lines (n >= 1), dumping to out (stderr if NULL) under the tag (e.g. "cellFiber").
++ * Installs the exit dump and, on POSIX, the SIGUSR1 dump. Only the first call opens; later ones return 0 and change
++ * nothing. Returns 0 on success, -1 if the ring could not be allocated (it then stays closed). */
++int trace_ring_open(unsigned n, FILE* out, const char* tag);
++
++/* The ring size a PS3_FIBER_TRACE-style setting asks for: 0 for none (NULL, empty, 0 or not a number); "1" keeps
++ * patch 0050's meaning, "on", as the last 4000 lines; anything above TRACE_RING_MAX_LINES is clamped to it. */
++#define TRACE_RING_ON_LINES 4000u
++unsigned trace_ring_lines_for(const char* setting);
++
++/* Non-zero once the ring is open. */
++int trace_ring_is_open(void);
++
++/* Adds one line (no newline needed). Thread-safe; does nothing while the ring is closed. */
++void trace_ring_add(const char* line);
++void trace_ring_addf(const char* fmt, ...)
++#if defined(__GNUC__) || defined(__clang__)
++    __attribute__((format(printf, 1, 2)))
++#endif
++    ;
++
++/* Writes the ring now (what the exit and SIGUSR1 dumps do). */
++void trace_ring_dump(void);
++
++/* Dumps completed so far, and lines added so far (for tests). */
++unsigned long long trace_ring_dumps(void);
++unsigned long long trace_ring_added(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* PS3RECOMP_TRACE_RING_H */
+diff --git a/tests/fiber_switch/CMakeLists.txt b/tests/fiber_switch/CMakeLists.txt
+index 8577d65a..6f69ae2a 100644
+--- a/tests/fiber_switch/CMakeLists.txt
++++ b/tests/fiber_switch/CMakeLists.txt
+@@ -28,6 +28,7 @@ endif()
+ add_executable(fiber_switch
+     main.c
+     "${PS3RECOMP_TREE_ROOT}/libs/spurs/cellFiber.c"
++    "${PS3RECOMP_TREE_ROOT}/libs/spurs/trace_ring.c"
+ )
+ 
+ # The case that signals a fiber from another host thread.
+diff --git a/tools/test_cellfiber_ppu.py b/tools/test_cellfiber_ppu.py
+index 53969d86..2151858a 100644
+--- a/tools/test_cellfiber_ppu.py
++++ b/tools/test_cellfiber_ppu.py
+@@ -54,10 +54,10 @@ def main():
+     with tempfile.TemporaryDirectory() as tmp:
+         ctx = Path(tmp) / 'test_fiber_context'
+         sched = Path(tmp) / 'fiber_switch'
+-        if not build(cc, ctx, 'libs/spurs/tests/test_fiber_context.c', 'libs/spurs/cellFiber.c',
++        if not build(cc, ctx, 'libs/spurs/tests/test_fiber_context.c', 'libs/spurs/cellFiber.c', 'libs/spurs/trace_ring.c',
+                      includes=('libs/spurs', 'include')):
+             return 1
+-        if not build(cc, sched, 'tests/fiber_switch/main.c', 'libs/spurs/cellFiber.c',
++        if not build(cc, sched, 'tests/fiber_switch/main.c', 'libs/spurs/cellFiber.c', 'libs/spurs/trace_ring.c',
+                      includes=('libs/spurs', 'include')):
+             return 1
+         ok = run(ctx, timeout=120)
+diff --git a/tools/test_trace_ring.py b/tools/test_trace_ring.py
+new file mode 100755
+index 00000000..5490337e
+--- /dev/null
++++ b/tools/test_trace_ring.py
+@@ -0,0 +1,57 @@
++#!/usr/bin/env python3
++"""The last-N-lines trace ring (libs/spurs/trace_ring.c) behind cellFiber's PS3_FIBER_TRACE=<n>.
++
++Builds libs/spurs/tests/test_trace_ring.c with trace_ring.c and runs each case in its own
++process: the ring keeps the last n lines in order, a SIGUSR1 dump is complete (also while
++another thread adds lines), and a normal exit dumps the ring.
++"""
++import os
++import pathlib
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = pathlib.Path(__file__).resolve().parents[1]
++CASES = ('lines_for', 'keeps_last_n', 'fewer_than_n', 'signal_dump_complete', 'signal_under_load')
++EXIT_DUMP = ['[t] trace begin: last 4 of 10 events', '[t] #7 event 7', '[t] #8 event 8',
++             '[t] #9 event 9', '[t] #10 event 10', '[t] trace end: 4 events']
++
++
++def main():
++    if os.name == 'nt':
++        print('SKIP: the fixture uses POSIX signals')
++        return 0
++    cc = os.environ.get('CC') or shutil.which('cc') or shutil.which('clang')
++    if not cc:
++        print('SKIP: no C compiler')
++        return 0
++    with tempfile.TemporaryDirectory(prefix='trace-ring-') as d:
++        exe = pathlib.Path(d) / 'test_trace_ring'
++        b = subprocess.run([cc, '-std=gnu17', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-pthread',
++                            str(ROOT / 'libs/spurs/tests/test_trace_ring.c'),
++                            str(ROOT / 'libs/spurs/trace_ring.c'), '-o', str(exe)],
++                           capture_output=True, text=True, timeout=60)
++        if b.returncode:
++            print(b.stdout + b.stderr)
++            print('FAIL: test_trace_ring did not build')
++            return 1
++        ok = True
++        for c in CASES:
++            x = subprocess.run([str(exe), c], capture_output=True, text=True, timeout=30)
++            last = (x.stdout.strip().splitlines() or [''])[-1]
++            print(c, 'ok' if x.returncode == 0 else f'FAILED ({x.returncode})', last, flush=True)
++            if x.returncode:
++                print(x.stdout[-2000:] + x.stderr[-2000:])
++                ok = False
++        x = subprocess.run([str(exe), 'exit_dump'], capture_output=True, text=True, timeout=30)
++        good = x.returncode == 0 and x.stdout.splitlines() == EXIT_DUMP
++        print('exit_dump', 'ok' if good else f'FAILED ({x.returncode})', flush=True)
++        if not good:
++            print(x.stdout[-2000:] + x.stderr[-2000:])
++            ok = False
++        return 0 if ok else 1
++
++
++if __name__ == '__main__':
++    sys.exit(main())

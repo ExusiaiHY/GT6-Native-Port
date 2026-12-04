@@ -1,0 +1,69 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] perf: one frame-time flusher at a time, 4 KB ledger lines,
+ a log line when the host has more threads than the ledger keeps
+
+Upstream: not yet submitted; written to be upstreamed (generic, no title names
+in the code paths)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0086)
+
+What (review of 0086):
+- ps3_perf_flush_frames takes a flag, so the atexit handler and the writer
+  thread never flush at the same time (both could write the same records).
+- ps3_perf_emit formats into 4 KB, not 1 KB: a "[perf] threads" line in a busy
+  title ran past 1 KB and was cut mid-token.
+- The Mach thread list logs once when the process has more threads than
+  PS3_PERF_THREADS (512); the rest are left out of the ledger's groups.
+
+---
+diff --git a/include/ps3emu/ps3_perf.h b/include/ps3emu/ps3_perf.h
+--- a/include/ps3emu/ps3_perf.h
++++ b/include/ps3emu/ps3_perf.h
+@@ -161,7 +161,9 @@
+ 
+ static inline void ps3_perf_emit(const char* fmt, ...)
+ {
+-    char s[1024];
++    /* 4 KB: a "[perf] threads" line with every busy thread named runs past
++     * 1 KB in a busy title, and a cut line loses its tail. */
++    char s[4096];
+     va_list ap;
+     va_start(ap, fmt);
+     vsnprintf(s, sizeof s, fmt, ap);
+@@ -332,8 +334,23 @@
+ 
+ /* The writer: records in order; one still waiting for its presented time is
+  * held up to PS3_PERF_PRESENTED_WAIT_NS when a backend reports those. */
++static inline void ps3_perf_flush_frames_locked(uint64_t now, int final);
++/* One flusher at a time: the writer thread and the atexit handler may both
++ * get here at exit, and two would write the same records twice. */
+ static inline void ps3_perf_flush_frames(uint64_t now, int final)
+ {
++    static int busy;
++    while (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
++#if !defined(_WIN32)
++        struct timespec ts = { 0, 1000000 };
++        nanosleep(&ts, NULL);
++#endif
++    }
++    ps3_perf_flush_frames_locked(now, final);
++    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
++}
++static inline void ps3_perf_flush_frames_locked(uint64_t now, int final)
++{
+     ps3_perf_state* s = &g_ps3_perf;
+     if (!s->write) return;
+     ps3_perf_frame batch[256];
+@@ -503,6 +520,12 @@
+     thread_act_array_t list;
+     mach_msg_type_number_t count = 0;
+     if (task_threads(mach_task_self(), &list, &count) != KERN_SUCCESS) return 0;
++    static int over_logged;
++    if (count > max && !over_logged) {
++        over_logged = 1;
++        fprintf(stderr, "[perf] %u host threads, past the %u the ledger keeps: the rest are "
++                "left out of its CPU groups\n", (unsigned)count, max);
++    }
+     for (mach_msg_type_number_t i = 0; i < count; i++) {
+         if (n < max) {
+             thread_extended_info_data_t ext;

@@ -1,0 +1,578 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] RSX: pipeline tables large enough for a whole game;
+ dropped draws counted by reason; sign expansion for TXD/TEXBEM; alpha to one
+
+Upstream: not yet submitted; written to be upstreamed (generic)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0064)
+
+What: (0) the Metal backend held 4096 pipelines and 4096 compiled
+functions, the engine 8192 pipelines; past the backend's cap every new
+pipeline failed with no log line, the engine cached the failure and every
+draw through it was dropped. Gran Turismo 6 has built 4096 pipelines by
+its player page (2,354 fragment and 134 vertex programs), so its first
+drive drew the sky, the HUD and a few objects: 1.6 million draws dropped
+by 330 s (run 20261029-220530), about 700 of a drive frame's 880 guest
+draws, and its shadow-map, environment-cube and reflection passes were
+cleared and drawn into by nothing. The tables now
+hold 32768 pipelines (the engine's index keeps slot + 1 in a u16) and
+16384 functions, and each logs once when full.
+(1) the fragment decompiler wraps a TXD, TEXBEM or TXPBEM fetch in
+_rsx_expand_input when the unit is biased or the fetch carries _bx2, but
+the two unit scans that decide whether the helper is defined
+(rsx_fp_texture_expand_units, rsx_fp_texture_bx2_units) looked at TEX,
+TXP, TXB and TXL only. A program whose only expanded fetch was one of the
+other three called an undefined function, failed to compile ("no matching
+overloaded function found"), and every draw through it was dropped: 8-14
+programs a run in Gran Turismo 6. Both scans now take the same opcodes as
+the gamma scan and the code generator, so the masks are also part of such
+a program's pipeline key.
+(2) SET_ANTI_ALIASING_CONTROL bit 8, alpha to one, was ignored. After the
+alpha test and the coverage step (0064) have read colour 0's alpha, it is
+written as 1 (rsx_fp_apply_alpha_to_one); the bit is pipeline state.
+(3) a guest draw dropped before the backend is now counted by reason
+(vertex fetch, mixed geometry sources, topology, nothing to draw, no
+target, a pipeline that did not build, a texture that could not be bound),
+the totals logged every 600 presents with the surface-read totals and
+read back by rsx_draw_engine_drop_counts; each drop is a line in the pass
+dump's draws.txt, the engine's pipeline count goes out with the totals,
+the first fetch failures are logged with the index
+array or the vertex arrays being read, and failed pipelines are logged
+past the 32-line cap on pipeline creation. An unparsed program for alpha
+to coverage or alpha to one is logged when its draw is dropped (batch 5
+review M-2).
+Reference: RPCS3's behaviour only, no emulator code: its decompiler
+expands every texture fetch of a biased unit and every _bx2 fetch,
+whatever the fetch opcode. Alpha to one is not RPCS3's (corrected,
+batch 6 review I-1): RPCS3 sets the host's multisample alpha-to-one
+state, which has no effect on a single-sample target; the program
+rewrite here is this port's own reading (D92).
+Tests (the table sizes have no unit test: a Metal test that builds 4097
+pipelines needs the HLSL toolchain; run 20261029-220530 against the
+verification run is the evidence): libs/video/tests/test_fp_decompiler.c (TEXBEM, TXPBEM and TXD are
+found by both scans and their programs define the helper, failed before;
+the four coverage thresholds by pixel parity; alpha to one after the
+coverage, in the MRT and single-target forms, and a buffer too small);
+test_color_feedback_engine.c (bit 8 makes its own pipeline with the alpha
+set after the coverage, failed with the bit ignored; a pipeline that does
+not build is counted as a pipeline drop).
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 8ae4c47..d30fb6b 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -43,8 +43,11 @@ extern u32 ppu_vm_size;
+ #define ENG_MAX_ZDEPTHS    64
+ #define ENG_MAX_TEXTURES   RSX_DRAW_ENGINE_TEXTURE_CACHE
+ #define ENG_MAX_VTEXTURES  64
+-#define ENG_MAX_PIPELINES  8192
+-#define ENG_PIPELINE_INDEX 16384u        /* open-addressed key index, 2x the table */
++/* Gran Turismo 6 builds about 4,100 pipelines by its player page and more in
++ * its drive (D93); at 8192 (and the Metal backend's 4096) every later program
++ * was dropped. The index stores slot + 1 in a u16, so 32768 is the ceiling. */
++#define ENG_MAX_PIPELINES  32768
++#define ENG_PIPELINE_INDEX 65536u        /* open-addressed key index, 2x the table */
+ #define ENG_VP_MEMO        8
+ #define ENG_MAX_BATCHES    256
+ #define ENG_VERT_STRIDE    (RSX_DSP_NUM_VERTEX_ATTR * 16u)
+@@ -378,6 +381,7 @@ void rsx_draw_engine_decode_render_state(const rsx_dispatch* rsx,
+     rs->bs_zpass     = rsx_dsp_reg(rsx, M_BACK_STENCIL_OP_ZPASS);
+     rs->depth_bounds_test = rsx_dsp_reg(rsx, M_DEPTH_BOUNDS_ENABLE) & 1;
+     rs->alpha_to_coverage = (rsx_dsp_reg(rsx, M_AA_CONTROL) >> 4) & 1;
++    rs->alpha_to_one      = (rsx_dsp_reg(rsx, M_AA_CONTROL) >> 8) & 1;
+ }
+ 
+ u64 rsx_draw_engine_hash_render_state(const rsx_be_render_state* rs, u64 hash)
+@@ -421,6 +425,7 @@ u64 rsx_draw_engine_hash_render_state(const rsx_be_render_state* rs, u64 hash)
+     ENG_HASH_FIELD(bs_zpass);
+     ENG_HASH_FIELD(depth_bounds_test);
+     ENG_HASH_FIELD(alpha_to_coverage);
++    ENG_HASH_FIELD(alpha_to_one);
+ #undef ENG_HASH_FIELD
+     return hash;
+ }
+@@ -2212,7 +2217,13 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+             return p->handle;
+         }
+     }
+-    if (g.n_pipelines >= ENG_MAX_PIPELINES) return 0;
++    if (g.n_pipelines >= ENG_MAX_PIPELINES) {
++        static u32 logs = 0;
++        if (PS3_LOG_FIRST(logs, 1))
++            fprintf(stderr, "[rsx engine] pipeline table full (%u): new programs are dropped\n",
++                    (u32)ENG_MAX_PIPELINES);
++        return 0;
++    }
+ 
+     u32 handle = 0;
+     int vi = 1, fi = 1;
+@@ -2254,8 +2265,23 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+          * pixel (an antialiased one at its sample grid), so the coverage is
+          * made in the program (rsx_fp_apply_alpha_to_coverage). */
+         if (fi > 0 && rs->alpha_to_coverage &&
+-            rsx_fp_apply_alpha_to_coverage(s_ps_hlsl, sizeof s_ps_hlsl) < 0)
++            rsx_fp_apply_alpha_to_coverage(s_ps_hlsl, sizeof s_ps_hlsl) < 0) {
++            static u32 logs = 0;
++            if (PS3_LOG_FIRST(logs, 8))
++                fprintf(stderr, "[rsx engine] alpha to coverage: program text not in the"
++                                " decompiler's form, draw dropped\n");
+             fi = -1;
++        }
++        /* Alpha to one (bit 8, D92): the alpha the coverage step read is then
++         * written as 1, as the hardware does after its coverage. */
++        if (fi > 0 && rs->alpha_to_one &&
++            rsx_fp_apply_alpha_to_one(s_ps_hlsl, sizeof s_ps_hlsl) < 0) {
++            static u32 logs = 0;
++            if (PS3_LOG_FIRST(logs, 8))
++                fprintf(stderr, "[rsx engine] alpha to one: program text not in the"
++                                " decompiler's form, draw dropped\n");
++            fi = -1;
++        }
+     }
+     if (vi > 0 && fi > 0)
+         handle = g.be->pipeline_create(g.be->user, s_vs_hlsl, s_ps_hlsl, rs,
+@@ -2292,7 +2318,10 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+             }
+         }
+     }
+-    { static u32 logs = 0; if (PS3_LOG_FIRST(logs, 32))
++    /* The first 32 pipelines, and (D93) the first 64 that fail on their own
++     * count, so a failure late in a run is not hidden by the cap. */
++    { static u32 logs = 0, fail_logs = 0;
++      if (handle ? PS3_LOG_FIRST(logs, 32) : PS3_LOG_FIRST(fail_logs, 64))
+         fprintf(stderr, "[rsx engine] pipeline %016llx: %s vp %d, fp %d,"
+                         " %u constants, fp %016llx -> %s\n",
+                 (unsigned long long)key, fixed ? "built-in" : "guest",
+@@ -2424,6 +2453,24 @@ static int dc_reserve_indices(u32 count)
+     return 1;
+ }
+ 
++/* The first fetch failures, with what was being read (D93): the index array,
++ * or each enabled vertex attribute's raw SET_VERTEX_DATA_ARRAY_OFFSET (0x1680)
++ * and FORMAT (0x1740) and whether the plan found its memory. */
++static void dc_fetch_fail_note(const char* what, u32 loc, u32 offset, u32 first, u32 count)
++{
++    static u32 logs = 0;
++    if (!PS3_LOG_FIRST(logs, 12)) return;
++    fprintf(stderr, "[rsx engine] draw dropped, %s: loc %u offset 0x%08X first %u count %u |",
++            what, loc, offset, first, count);
++    for (u32 a = 0; a < 16 && !loc && !offset; a++) {
++        const u32 fmt = rsx_dsp_reg(&g.rsx, 0x1740 + a * 4u);
++        if (!((fmt >> 4) & 0xFu)) continue;   /* size 0: disabled */
++        fprintf(stderr, " a%u off %08X fmt %08X%s", a, rsx_dsp_reg(&g.rsx, 0x1680 + a * 4u), fmt,
++                dc.fetch_plan.attr[a].stable_base ? "" : " nobase");
++    }
++    fprintf(stderr, "\n");
++}
++
+ /* Turn this group's batches into a reference list, recording a CUT rather
+  * than fetching a phantom vertex wherever the restart sentinel appears, then
+  * collapse repeated references and fetch each unique vertex once.
+@@ -2471,6 +2518,7 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
+                     dc.fetch_ok = 0;
+                 continue;
+             }
++            dc_fetch_fail_note("index run not mapped (read index by index)", ia_loc, ia.offset, first, count);
+             for (u32 i = 0; i < count && dc.fetch_ok; i++) {
+                 const u8* p = run ? run + (size_t)i * esz
+                     : eng_guest_ptr(NULL, ia_loc, ia.offset + (first + i) * esz, esz);
+@@ -2512,6 +2560,7 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
+     }
+     if (!rsx_vertex_fetch_many(&dc.fetch_plan, dc.refs, dc.n_refs,
+                                layout->stride ? dc.verts : NULL)) {
++        dc_fetch_fail_note("vertex fetch", 0, 0, 0, dc.n_refs);
+         dc.fetch_ok = 0;
+         return;
+     }
+@@ -3505,15 +3554,42 @@ static void eng_log_rect_clear(const char* what, const u32 rc[4], u32 w, u32 h)
+                 what, rc[0], rc[1], rc[2], rc[3], w, h);
+ }
+ 
++/* Guest draws the engine drops before they reach the backend, by reason
++ * (D93): the running totals go out with the surface-read totals every
++ * ENG_SURFACE_READS_EVERY presents, and each drop is a line in the pass
++ * dump's draws.txt. Before, only a texture that could not be bound was
++ * visible; a draw that failed its vertex fetch or whose program did not
++ * translate vanished, though draw_stats still counted it. */
++enum { ENG_DROP_FETCH, ENG_DROP_MIXED, ENG_DROP_TOPOLOGY, ENG_DROP_EMPTY,
++       ENG_DROP_TARGET, ENG_DROP_PIPELINE, ENG_DROP_TEXTURE, ENG_DROP_N };
++static const char* const s_drop_name[ENG_DROP_N] = {
++    "fetch", "mixed", "topology", "empty", "target", "pipeline", "texture" };
++static unsigned long long s_drops[ENG_DROP_N];
++
++static void eng_drop(u32 why)
++{
++    s_drops[why]++;
++    if (why != ENG_DROP_TEXTURE) pd_drop(s_drop_name[why]);
++}
++
++void rsx_draw_engine_drop_counts(unsigned long long out[RSX_ENGINE_DROP_REASONS])
++{
++    for (u32 i = 0; i < RSX_ENGINE_DROP_REASONS && i < ENG_DROP_N; i++) out[i] = s_drops[i];
++}
++
+ static void sink_end(void* user, const rsx_dispatch* r)
+ {
+     (void)user; (void)r;
+     if (g.ready && dc.n_packets) g.frame_draws++;
+-    if (!g.ready || !dc.n_packets || !dc.fetch_ok) return;
++    if (!g.ready || !dc.n_packets) return;
++    if (!dc.fetch_ok) { eng_drop(ENG_DROP_FETCH); return; }
+     /* Mixed geometry sources have no defined concatenation here. Reject the
+      * whole group instead of drawing partial/misordered geometry. */
+     if (dc.n_immediate && (dc.n_arr || dc.n_idx || dc.inl_bytes ||
+-                          r->inline_dropped != dc.inline_dropped_at_begin)) return;
++                          r->inline_dropped != dc.inline_dropped_at_begin)) {
++        eng_drop(ENG_DROP_MIXED);
++        return;
++    }
+ 
+     const u32 prim = g.rsx.current_primitive;
+     /* Everything that becomes triangles -- lists, strips, fans, quads, quad
+@@ -3528,33 +3604,37 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     int scratch = 0;
+     const int rebuild = eng_topology_rebuild(prim, 0, &scratch) != 0;
+     if (!rebuild) {
+-        if (rsx_primitive_needs_expansion(prim)) return;
++        if (rsx_primitive_needs_expansion(prim)) { eng_drop(ENG_DROP_TOPOLOGY); return; }
+         topology = rsx_primitive_topology(prim);
+-        if (topology == RSX_TOPOLOGY_UNSUPPORTED) return;
++        if (topology == RSX_TOPOLOGY_UNSUPPORTED) { eng_drop(ENG_DROP_TOPOLOGY); return; }
+     }
+ 
+     rsx_vertex_layout_plan layout;
+     eng_vertex_layout(&layout);
+     dc_fetch(&layout, rebuild);
+-    if (!dc.n_verts || !dc.fetch_ok) return;
++    if (!dc.fetch_ok) { eng_drop(ENG_DROP_FETCH); return; }
++    if (!dc.n_verts) { eng_drop(ENG_DROP_EMPTY); return; }
+ 
+     int indexed = 0;
+     u32 n_draw = dc.n_source_refs;
+     if (rebuild) {
+-        if (!eng_topology_rebuild(prim, dc.refs_remapped, &indexed)) return;
++        if (!eng_topology_rebuild(prim, dc.refs_remapped, &indexed)) {
++            eng_drop(ENG_DROP_TOPOLOGY);
++            return;
++        }
+         n_draw = indexed
+             ? rsx_draw_engine_topology_index_count(prim, dc.n_source_refs,
+                                                    dc.cuts, dc.n_cuts)
+             : dc.n_source_refs - dc.n_source_refs % 3u;
+     }
+-    if (!n_draw) return;
++    if (!n_draw) { eng_drop(ENG_DROP_EMPTY); return; }
+ 
+     rsx_be_render_state rs;
+     rsx_draw_engine_decode_render_state(&g.rsx, &rs);
+ 
+     u32 targets[RSX_BE_MAX_COLOR_TARGETS];
+     const u32 n_targets = eng_current_target_set(targets);
+-    if (!n_targets) return;
++    if (!n_targets) { eng_drop(ENG_DROP_TARGET); return; }
+     const u32 target = targets[0];
+ 
+     rsx_dsp_surface sf;
+@@ -3575,7 +3655,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
+                                           eng_surface_format(sf.color_format),
+                                           n_targets, &pipeline_is_fixed, &tex_used,
+                                           &fp_hash);
+-    if (!pipeline) return;
++    if (!pipeline) { eng_drop(ENG_DROP_PIPELINE); return; }
+     if (fp_hash && eng_debug_fp(fp_hash, pipeline)) return;
+ 
+     /* Textures before any pipeline or target binding: a cache refresh can
+@@ -3590,7 +3670,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     memset(vsamplers, 0, sizeof vsamplers);
+     const u32 tex_mask = sink_bind_textures(targets, n_targets, zslot, tex_used,
+                                             textures, samplers);
+-    if (tex_mask == ENG_INVALID) return;
++    if (tex_mask == ENG_INVALID) { eng_drop(ENG_DROP_TEXTURE); return; }
+     const u32 vtex_mask = sink_bind_vertex_textures(eng_vtex_mask(), vtextures,
+                                                     vsamplers);
+ 
+@@ -3889,6 +3969,12 @@ static void eng_surface_reads_log(void)
+             g.frames, (unsigned long long)g.reads_s, (unsigned long long)g.reads_i,
+             (unsigned long long)g.reads_i_stale, (unsigned long long)g.reads_i_in_step,
+             (unsigned long long)g.reads_i_failed, (unsigned long long)g.reads_cube);
++    fprintf(stderr, "[rsx engine] draws dropped after %u frames: fetch %llu mixed %llu"
++                    " topology %llu empty %llu target %llu pipeline %llu texture %llu,"
++                    " pipelines %u\n",
++            g.frames, s_drops[ENG_DROP_FETCH], s_drops[ENG_DROP_MIXED],
++            s_drops[ENG_DROP_TOPOLOGY], s_drops[ENG_DROP_EMPTY], s_drops[ENG_DROP_TARGET],
++            s_drops[ENG_DROP_PIPELINE], s_drops[ENG_DROP_TEXTURE], g.n_pipelines);
+ }
+ 
+ static void eng_present(u32 buffer_id)
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index 4bcc18f..47df00d 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -100,6 +100,8 @@ typedef struct rsx_be_render_state {
+      * draw's sample coverage. Last, so a backend that builds the struct
+      * itself and never sets it keeps the old behaviour. */
+     u32 alpha_to_coverage;
++    /* Bit 8: colour 0's alpha is written as 1 after the coverage (D92). */
++    u32 alpha_to_one;
+ } rsx_be_render_state;
+ 
+ /* submit_and_wait reasons, for a backend that wants to log or count them. */
+@@ -402,6 +404,12 @@ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32
+  * engine could draw it; a clear is one CLEAR_SURFACE, whatever its mask. */
+ void rsx_draw_engine_frame_counts(u32* draws, u32* clears);
+ 
++/* Guest draws dropped before the backend, by reason, since start (D93): vertex
++ * fetch, mixed geometry sources, topology, nothing to draw, no target, a
++ * pipeline that did not build, a texture that could not be bound. */
++#define RSX_ENGINE_DROP_REASONS 7
++void rsx_draw_engine_drop_counts(unsigned long long out[RSX_ENGINE_DROP_REASONS]);
++
+ /* --- test hooks ---------------------------------------------------------- */
+ 
+ /* Draws that ran the guest's OWN programs in the last presented frame. A draw
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index dd6b9bc..bd2a763 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -561,8 +561,11 @@ static void fp_gamma_helper(Out* out)
+         "                  (mask & 8u) ? decoded.a : v.a);\n}\n");
+ }
+ 
+-/* Texture sign expansion: units a TEX/TXP/TXB/TXL fetches from whose
+- * expand mask is set. The same walk as the gamma one. */
++/* Texture sign expansion: units a TEX/TXP/TXB/TXL/TXD/TEXBEM/TXPBEM fetches
++ * from whose expand mask is set. The same walk and the same opcodes as the
++ * gamma one, and as the fetches the decompiler expands: a program whose only
++ * expanded fetch was a TXD or a TEXBEM called the helper without its
++ * definition and failed to compile (D91). */
+ u32 rsx_fp_texture_expand_units(const u8* ucode, u32 max_bytes,
+                                  const u8 expand_masks[16])
+ {
+@@ -575,7 +578,8 @@ u32 rsx_fp_texture_expand_units(const u8* ucode, u32 max_bytes,
+         const u32 w3 = rsx_fp_read_word(ucode + off + 12);
+         const u32 op = (w0 >> 24) & 63u, unit = (w0 >> FP_TEX_UNIT_SHIFT) & 15u;
+         if (!(w2 & FP_BRANCH) && expand_masks[unit] &&
+-            (op == OP_TEX || op == OP_TXP || op == OP_TXB || op == OP_TXL))
++            (op == OP_TEX || op == OP_TXP || op == OP_TXB || op == OP_TXL ||
++             op == OP_TXD || op == OP_TEXBEM || op == OP_TXPBEM))
+             units |= 1u << unit;
+         off += 16;
+         if (!(w2 & FP_BRANCH) && ((w1 & 3u) == 2 || (w2 & 3u) == 2 || (w3 & 3u) == 2)) off += 16;
+@@ -584,7 +588,8 @@ u32 rsx_fp_texture_expand_units(const u8* ucode, u32 max_bytes,
+     return 0;
+ }
+ 
+-/* Units a TEX/TXP/TXB/TXL reads with EXP_TEX (OPDEST bit 21, _bx2). */
++/* Units a TEX/TXP/TXB/TXL/TXD/TEXBEM/TXPBEM reads with EXP_TEX (OPDEST bit
++ * 21, _bx2): every fetch the decompiler wraps in _rsx_expand_input (D91). */
+ u32 rsx_fp_texture_bx2_units(const u8* ucode, u32 max_bytes)
+ {
+     if (!ucode) return 0;
+@@ -596,7 +601,8 @@ u32 rsx_fp_texture_bx2_units(const u8* ucode, u32 max_bytes)
+         const u32 w3 = rsx_fp_read_word(ucode + off + 12);
+         const u32 op = (w0 >> 24) & 63u, unit = (w0 >> FP_TEX_UNIT_SHIFT) & 15u;
+         if (!(w2 & FP_BRANCH) && (w0 & (1u << 21)) &&
+-            (op == OP_TEX || op == OP_TXP || op == OP_TXB || op == OP_TXL))
++            (op == OP_TEX || op == OP_TXP || op == OP_TXB || op == OP_TXL ||
++             op == OP_TXD || op == OP_TEXBEM || op == OP_TXPBEM))
+             units |= 1u << unit;
+         off += 16;
+         if (!(w2 & FP_BRANCH) && ((w1 & 3u) == 2 || (w2 & 3u) == 2 || (w3 & 3u) == 2)) off += 16;
+@@ -1637,6 +1643,40 @@ int rsx_fp_apply_alpha_to_coverage(char* hlsl, u32 out_size)
+     return 1;
+ }
+ 
++int rsx_fp_apply_alpha_to_one(char* hlsl, u32 out_size)
++{
++    if (!hlsl || out_size == 0)
++        return -1;
++    char* marker = NULL;
++    for (char* p = strstr(hlsl, "    return "); p;
++         p = strstr(p + 1, "    return "))
++        marker = p;
++    if (!marker)
++        return -1;
++    char* expression = marker + strlen("    return ");
++    char* terminator = strstr(expression, ";\n}\n");
++    if (!terminator || terminator == expression ||
++        (size_t)(terminator - expression) >= 96)
++        return -1;
++    char output[96];
++    memcpy(output, expression, (size_t)(terminator - expression));
++    output[terminator - expression] = '\0';
++    const int mrt = fp_returns_struct(hlsl);
++    char suffix[256];
++    const int n = snprintf(suffix, sizeof(suffix),
++        "    %s _rsx_a2one_out = %s;\n"
++        "    _rsx_a2one_out%s.a = 1.0;\n"
++        "    return _rsx_a2one_out;\n}\n",
++        mrt ? "PSOutput" : "float4", output, mrt ? ".t0" : "");
++    if (n < 0 || (u32)n >= sizeof(suffix))
++        return -1;
++    const size_t prefix = (size_t)(marker - hlsl);
++    if (prefix + (size_t)n + 1 > out_size)
++        return -1;
++    memcpy(marker, suffix, (size_t)n + 1);
++    return 1;
++}
++
+ /* --- kept from this tree when adopting the newer decompiler ---------------
+  * rsx_d3d12_backend.c calls both of these: extract_consts feeds the per-draw
+  * fp_k[] slots, code_hash keys the PSO cache on the ucode rather than the
+diff --git a/libs/video/rsx_fp_decompiler.h b/libs/video/rsx_fp_decompiler.h
+index 1a75544..4993945 100644
+--- a/libs/video/rsx_fp_decompiler.h
++++ b/libs/video/rsx_fp_decompiler.h
+@@ -183,6 +183,12 @@ int rsx_fp_apply_alpha_test_buffered(
+  * not in the decompiler's form or too long for out_size. */
+ int rsx_fp_apply_alpha_to_coverage(char* hlsl, u32 out_size);
+ 
++/* Alpha to one (SET_ANTI_ALIASING_CONTROL bit 8): colour 0's alpha is written
++ * as 1, after the alpha test and the coverage step have read it. Returns 1
++ * when applied, -1 on a program text not in the decompiler's form or too long
++ * for out_size. */
++int rsx_fp_apply_alpha_to_one(char* hlsl, u32 out_size);
++
+ /* Plan one 256-byte-aligned allocation in a fence-retired PS constant ring.
+  * Returns 1 when it fits, 0 when the caller must submit/wait/reset first, and
+  * -1 when one allocation can never fit. */
+diff --git a/libs/video/rsx_metal_backend.m b/libs/video/rsx_metal_backend.m
+index 10ae9ad..09852a6 100644
+--- a/libs/video/rsx_metal_backend.m
++++ b/libs/video/rsx_metal_backend.m
+@@ -2480,10 +2480,13 @@ static void release_surfaces(void)
+ #include "rsx_draw_engine.h"
+ 
+ #define ENG_MAX_OBJECTS  4096
+-#define ENG_MAX_PIPES    4096
++/* Gran Turismo 6 had built 4096 pipelines by its player page; every program
++ * after that failed with no log line, so its drive drew the sky and the HUD
++ * and little else (D93). The engine's table holds 32768. */
++#define ENG_MAX_PIPES    32768
+ #define ENG_MAX_RECORDS  8192
+ #define ENG_MAX_VIEWS    256
+-#define ENG_MAX_FUNCS    4096
++#define ENG_MAX_FUNCS    16384
+ #define ENG_MAX_SAMPLERS 256
+ #define ENG_ALIGN        256u
+ /* One frame's staging. Past it the backend submits and waits rather than
+@@ -3397,7 +3400,13 @@ static id<MTLFunction> eng_function(const char* hlsl, int stage,
+     const u64 hash = fnv1a64(hlsl, (u32)strlen(hlsl), 1469598103934665603ull);
+     for (u32 i = 0; i < s_eng_func_count; i++)
+         if (s_eng_func[i].hash == hash) return s_eng_func[i].fn;
+-    if (s_eng_func_count >= ENG_MAX_FUNCS) return nil;
++    if (s_eng_func_count >= ENG_MAX_FUNCS) {
++        static u32 logs = 0;
++        if (!logs++)
++            fprintf(stderr, "[rsx engine/metal] function table full (%u): new programs fail\n",
++                    (u32)ENG_MAX_FUNCS);
++        return nil;
++    }
+ 
+     id<MTLFunction> fn = nil;
+     char name[64];
+@@ -3428,7 +3437,13 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
+     if (!s_dev || !s_guest_shaders || !vertex_stride) return 0;
+     if (!rt_count) rt_count = 1;
+     if (rt_count > RSX_BE_MAX_COLOR_TARGETS) rt_count = RSX_BE_MAX_COLOR_TARGETS;
+-    if (s_eng_pipe_count >= ENG_MAX_PIPES) return 0;
++    if (s_eng_pipe_count >= ENG_MAX_PIPES) {
++        static u32 logs = 0;
++        if (!logs++)
++            fprintf(stderr, "[rsx engine/metal] pipeline table full (%u): new pipelines fail\n",
++                    (u32)ENG_MAX_PIPES);
++        return 0;
++    }
+     id<MTLFunction> vs = eng_function(vs_hlsl, RSX_SHADER_STAGE_VERTEX, "vp");
+     if (!vs) return 0;
+     id<MTLFunction> fs = eng_function(ps_hlsl, RSX_SHADER_STAGE_FRAGMENT, "fp");
+diff --git a/libs/video/tests/test_color_feedback_engine.c b/libs/video/tests/test_color_feedback_engine.c
+index 4c73204..539dcb7 100644
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -21,6 +21,7 @@ static u32 snap_rect(void* user,u32 src,u32 w,u32 h,u32 fw,u32 fh){(void)user;re
+ static unsigned cube_copies; static u32 cube_faces[6], cube_w, cube_fw;
+ static u32 snap_cube(void* user,const u32 faces[6],u32 w,u32 h,u32 fw,u32 fh){(void)user;(void)h;(void)fh;cube_copies++;memcpy(cube_faces,faces,sizeof cube_faces);cube_w=w;cube_fw=fw;return stub_handle();}
+ static char a2c_ps[65536];
++static u32 refused_pipeline(void* u,const char* vs,const char* ps,const rsx_be_render_state* rs,const rsx_vertex_layout_plan* l,u32 stride,rsx_be_format f,u32 n){(void)u;(void)vs;(void)ps;(void)rs;(void)l;(void)stride;(void)f;(void)n;return 0;}
+ static u32 a2c_pipeline(void* u,const char* vs,const char* ps,const rsx_be_render_state* rs,const rsx_vertex_layout_plan* l,u32 stride,rsx_be_format f,u32 n){snprintf(a2c_ps,sizeof a2c_ps,"%s",ps);return stub_pipeline_create(u,vs,ps,rs,l,stride,f,n);}
+ static void rejection(u32 method,u32 value){up();m(method,value);draw_triangle();T(!stub.n_draw&&copies==0,"unsupported layout rejects before draw or copy");down();}
+ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+@@ -119,7 +120,15 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+   * threshold and the state is a pipeline of its own; without the bit nothing changes. */
+  {up();feedback_backend.pipeline_create=a2c_pipeline;{u8 vp[16];rsx_test_vp_mov_out(vp,0,RSX_TEST_VP_SWZ_IDENT,0,1);m(0x1E9C,0);for(u32 i=0;i<4;i++){u32 w;memcpy(&w,vp+i*4,4);m(0xB80+i*4,w);}m(0x1EA0,0);}rsx_test_fp_instr(vm_base+0x70000,RSX_TEST_FP_OPC(0x01)|RSX_TEST_FP_MASK_XYZW|RSX_TEST_FP_INSRC_TC0|RSX_TEST_FP_END,RSX_TEST_FP_SRC_INPUT|RSX_TEST_FP_SWZ_IDENT);m(0x8E4,0x70000|2);m(0x1D60,64);m(M_TEX_UNIT+0x0C,0);draw_triangle();const int base=stub.n_pipeline_create;T(!strstr(a2c_ps,"_rsx_a2c_t"),"no alpha to coverage without the bit");
+   m(M_AA_CONTROL,0xFFFF0011);draw_triangle();T(stub.n_pipeline_create==base+1&&strstr(a2c_ps,"_rsx_a2c_t")&&stub.n_draw==2,"alpha to coverage makes its own pipeline with the coverage threshold");
+-  m(M_AA_CONTROL,0xFFFF0001);draw_triangle();T(stub.n_pipeline_create==base+1&&stub.n_draw==3,"clearing the bit returns to the first pipeline");feedback_backend.pipeline_create=stub_pipeline_create;down();}
++  m(M_AA_CONTROL,0xFFFF0001);draw_triangle();T(stub.n_pipeline_create==base+1&&stub.n_draw==3,"clearing the bit returns to the first pipeline");
++  /* Bit 8, alpha to one (D92): GT6's trees set 0xFFFF0110; the alpha is written as 1
++   * after the coverage, in a pipeline of its own. */
++  T(!strstr(a2c_ps,"_rsx_a2one_out"),"no alpha to one without bit 8");
++  m(M_AA_CONTROL,0xFFFF0110);draw_triangle();T(stub.n_pipeline_create==base+2&&strstr(a2c_ps,"_rsx_a2c_t")&&strstr(a2c_ps,"_rsx_a2one_out.a = 1.0;")&&strstr(a2c_ps,"_rsx_a2c_t")<strstr(a2c_ps,"_rsx_a2one_out")&&stub.n_draw==4,"alpha to one sets alpha after the coverage, in its own pipeline");
++  /* A program the backend refuses drops its draw, and the drop is counted by reason (D93); a state not seen before, so a new pipeline is asked for. */
++  {unsigned long long d0[RSX_ENGINE_DROP_REASONS],d1[RSX_ENGINE_DROP_REASONS];rsx_draw_engine_drop_counts(d0);feedback_backend.pipeline_create=refused_pipeline;m(M_AA_CONTROL,0xFFFF0100);const int nd=stub.n_draw;draw_triangle();rsx_draw_engine_drop_counts(d1);
++   T(stub.n_draw==nd&&d1[5]==d0[5]+1&&d1[0]==d0[0],"a draw whose pipeline does not build is counted as a pipeline drop");}
++  feedback_backend.pipeline_create=stub_pipeline_create;down();}
+  /* A cube map whose six faces are colour surfaces (0064): GT6 renders a 32x32 FP16 cube
+   * face by face into targets 0x4000 apart and samples it in the drive. The six faces become
+   * one cube copy (C); with a face missing, or without the backend call, the cube is a guest
+diff --git a/libs/video/tests/test_fp_decompiler.c b/libs/video/tests/test_fp_decompiler.c
+index 6f7c5f8..365dbf4 100644
+--- a/libs/video/tests/test_fp_decompiler.c
++++ b/libs/video/tests/test_fp_decompiler.c
+@@ -227,6 +227,27 @@ int main(void)
+         rsx_fp_decompile_buffered_shadow_color_expand_ex(prog, sizeof prog, CTRL_32BIT, 0, NULL, NULL,
+                                                          expand, hlsl, sizeof hlsl, &nk);
+         check("texbem_expand", hlsl, "_rsx_expand_input(rsx_tex[2].Sample(rsx_samp[2], (_rsx_x2d1).xy), 7u, false)");
++        /* ...and the program defines the helper it calls (D91): the unit scans
++         * missed TEXBEM, TXPBEM and TXD, so a program whose only re-centred
++         * or _bx2 fetch was one of them called an undeclared function, failed
++         * to compile and had every draw dropped (14 programs a run in Gran
++         * Turismo 6). */
++        check_true("texbem_expand_units", rsx_fp_texture_expand_units(prog, sizeof prog, expand) == 4u);
++        check("texbem_expand_helper", hlsl, "float4 _rsx_expand_input(float4 v, uint mask, bool bx2)");
++        put_word(prog + 0, OPC(0x33) | OUTMASK_ALL | INSRC(4) | TEXU(2) | (1u << 21) | END); /* TEXBEM_bx2 */
++        check_true("texbem_bx2_units", rsx_fp_texture_bx2_units(prog, sizeof prog) == 4u);
++        rsx_fp_decompile(prog, sizeof prog, CTRL_32BIT, hlsl, sizeof hlsl);
++        check("texbem_bx2_call",   hlsl, "_rsx_expand_input(rsx_tex[2].Sample(rsx_samp[2], (_rsx_x2d1).xy), 15u, true)");
++        check("texbem_bx2_helper", hlsl, "float4 _rsx_expand_input(float4 v, uint mask, bool bx2)");
++        put_word(prog + 0, OPC(0x34) | OUTMASK_ALL | INSRC(4) | TEXU(2) | (1u << 21) | END); /* TXPBEM_bx2 */
++        check_true("txpbem_bx2_units", rsx_fp_texture_bx2_units(prog, sizeof prog) == 4u);
++        put_word(prog + 0, OPC(0x19) | OUTMASK_ALL | INSRC(4) | TEXU(1) | (1u << 21) | END); /* TXD_bx2 */
++        check_true("txd_bx2_units", rsx_fp_texture_bx2_units(prog, sizeof prog) == 2u);
++        rsx_fp_decompile(prog, sizeof prog, CTRL_32BIT, hlsl, sizeof hlsl);
++        check("txd_bx2_helper", hlsl, "float4 _rsx_expand_input(float4 v, uint mask, bool bx2)");
++        u8 expand1[16] = {0}; expand1[1] = 0x3;
++        put_word(prog + 0, OPC(0x19) | OUTMASK_ALL | INSRC(4) | TEXU(1) | END);
++        check_true("txd_expand_units", rsx_fp_texture_expand_units(prog, sizeof prog, expand1) == 2u);
+ 
+         put_word(prog + 0, OPC(0x19) | OUTMASK_ALL | INSRC(4) | TEXU(1) | END); /* TXD r0, TC0, r1, r2 */
+         check_true("txd_ok", rsx_fp_decompile(prog, sizeof prog, CTRL_32BIT, hlsl, sizeof hlsl) > 0);
+@@ -306,6 +327,29 @@ int main(void)
+         check("mrt_a2c_cmp",  hlsl, "if (!(_rsx_a2c_out.t0.a > _rsx_a2c_t)) discard;");
+         check("mrt_a2c_ret",  hlsl, "    return _rsx_a2c_out;\n}\n");
+         check_true("a2c_no_position", rsx_fp_apply_alpha_to_coverage((char[]){"float4 main() : SV_TARGET {\n    return x;\n}\n"}, 64) == -1);
++        /* The four thresholds and their pixel parity (batch 5 review M-3):
++         * (even, even) 1/8, (even, odd) 7/8, (odd, even) 5/8, (odd, odd) 3/8. */
++        check("mrt_a2c_odd_x",  hlsl, "(_rsx_a2c_p.x & 1u)\n"
++                                      "            ? ((_rsx_a2c_p.y & 1u) ? 0.375 : 0.625)\n"
++                                      "            : ((_rsx_a2c_p.y & 1u) ? 0.875 : 0.125);");
++        /* Alpha to one (bit 8, D92): after the coverage test, target 0's
++         * alpha is written as 1. */
++        check_true("mrt_a2one_patched", rsx_fp_apply_alpha_to_one(hlsl, sizeof(hlsl)) == 1);
++        check("mrt_a2one_type", hlsl, "PSOutput _rsx_a2one_out = _rsx_a2c_out;");
++        check("mrt_a2one_set",  hlsl, "    _rsx_a2one_out.t0.a = 1.0;\n    return _rsx_a2one_out;\n}\n");
++        {
++            char one[512] = "float4 main(PSInput input) : SV_TARGET {\n    float4 r0 = 0;\n    return r0 * 0.5;\n}\n";
++            check_true("a2c_single_patched", rsx_fp_apply_alpha_to_coverage(one, sizeof one) == -1);
++            char one2[2048] = "struct PSInput { float4 position : SV_POSITION; };\n"
++                             "float4 main(PSInput input) : SV_TARGET {\n    float4 r0 = 0;\n    return r0 * 0.5;\n}\n";
++            check_true("a2c_single_ok", rsx_fp_apply_alpha_to_coverage(one2, sizeof one2) == 1);
++            check("a2c_single_type", one2, "float4 _rsx_a2c_out = r0 * 0.5;");
++            check("a2c_single_cmp",  one2, "if (!(_rsx_a2c_out.a > _rsx_a2c_t)) discard;");
++            check_true("a2one_single_ok", rsx_fp_apply_alpha_to_one(one2, sizeof one2) == 1);
++            check("a2one_single", one2, "float4 _rsx_a2one_out = _rsx_a2c_out;\n"
++                                        "    _rsx_a2one_out.a = 1.0;\n    return _rsx_a2one_out;\n}\n");
++            check_true("a2one_too_small", rsx_fp_apply_alpha_to_one(one2, (u32)strlen(one2) + 8u) == -1);
++        }
+ 
+         /* The same program under 16-bit exports: r2 is a plain temp there, so
+          * the colour is h0 alone and nothing about the output changes. */

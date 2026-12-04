@@ -1,0 +1,333 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] cellVdec: CellVdecAvcInfo carries the stream's frame rate and
+ frame_mbs_only_flag; review fixes in cellDmux/cellAdec/cellVdec
+
+Upstream: not yet submitted; written to be upstreamed (generic, no title names)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0072)
+
+What: the AVC picture info a picture item points to (CellVdecAvcInfo) was
+zero past its width and height. A player that paces its pictures by the
+info's frameRateCode then reads 0, CELL_VDEC_AVC_FRC_24000DIV1001: a 59.94 Hz
+stream was shown at 23.976 Hz while its audio ran at its own speed, so the
+player's video clock waited for an audio clock that stopped once the
+picture queue and the demuxer's video queue were full and no more audio
+could be demuxed (GT6's opening movie stopped after 59 pictures). Now both
+paths fill the stream fields: frameRateCode (the nearest CELL_VDEC_AVC_FRC_*
+code to the frame time from the SPS's VUI timing on the callback-only path,
+or to the decoder's frame time on the libavcodec path), timing_info_present,
+fixed_frame_rate and vui_parameters_present (set when the timing is known),
+frame_mbs_only_flag (the SPS's on the callback-only path; 1 on the decoder
+path), pic_struct frame; the callback-only path's pictureType is "unknown".
+The per-decoder guest block for the item and its info grows from 0x100 to
+0x200 bytes: CellVdecAvcInfo is 0x138 bytes and at +0x80 it ran into the
+next decoder's item.
+Also (batch 14 review M-1..M-4): ATRAC3plus channelConfigIndex is the
+configuration index (1..7 = 1, 2, 3, 4, 6, 7, 8 channels), not the channel
+count; ResetStreamAndWaitDone waits until DEMUX_DONE has been delivered
+(it watched `running`, which drops before the callback, and any other
+broadcast woke it early); the PES parser reads a PTS only when the header
+holds 5 bytes and a DTS only with 10; the callback-only vdec stamps pictures
+without a PTS with the exact SPS frame time (num/den, the remainder carried:
+59.94 Hz is 1501.5 ticks and rounding to 1502 drifted about 91 ms over a
+275 s movie); the message-thread comments say one thread per library, not
+per decoder. CellDmuxAuInfoEx keeps auMaxSize at +8: RPCS3 models it as
+CellDmuxAuInfo itself.
+Also: runtime/spu/tests/test_spu_workload_masked.c links again (it includes
+spu_workload.c, which calls the interpreter's spu_dispatch since patch 0008;
+the test never runs a job, so a stub that asserts stands in).
+Layout reference: the SDK's CellVdecAvcInfo as RPCS3 models it
+(Emu/Cell/Modules/cellVdec.h, cellVdec.cpp's GetPicItem; read as a reference;
+GPL code, nothing copied); GT6's player reads +0x13 and +0x1C.
+Tests: tests/test_pamf_header_dmux.c: the callback-only vdec's item for a
+synthetic SPS with VUI 1001/120000 reports frameRateCode 6 (59.94), timing
+and fixed-rate flags, frame_mbs_only_flag 1, pic_struct frame (both checks
+fail without this patch); picture 2 without a PTS is stamped 1501 ticks
+after picture 1 (1501.5, the half carried).
+diff --git a/libs/codec/cellAdec.c b/libs/codec/cellAdec.c
+--- a/libs/codec/cellAdec.c
++++ b/libs/codec/cellAdec.c
+@@ -128,8 +128,10 @@
+                        (u64)(s64)msg_data, (u64)a->cbArg, 0, 0, 0, 0);
+ }
+ 
+-/* The messages go out on a decoder thread of their own, in order (patch
+- * 0072), as libadec sends them; see cellVdec.c for the deadlock a call on the
++/* The messages go out on a message thread, in order (patch 0072), off the
++ * DecodeAu caller's thread, as libadec sends them; one thread serves every
++ * adec handle here, where libadec has one per decoder (patch 0073 wording;
++ * BACKLOG). See cellVdec.c for the deadlock a call on the
+  * DecodeAu caller's thread gave. One lock for the slot counters and the queue. */
+ #include <pthread.h>
+ typedef struct { u32 slot, type; s32 data; } AdecMsg;
+@@ -373,7 +375,10 @@
+         vm_write32(bsi + 0x14, a->pcmBytes);
+         if (a->ptsTicks == 3840u) {      /* ATRAC3plus: CellAdecAtracXInfo {samplingFreq, channelConfigIndex, nbytes} */
+             vm_write32(bsi + 0, 48000);
+-            vm_write32(bsi + 4, a->pcmBytes / (2048u * 4u));
++            /* channelConfigIndex is ATRAC3plus's channel configuration, not
++             * a count: 1..7 = 1, 2, 3, 4, 6, 7, 8 channels (patch 0073). */
++            const u32 ch = a->pcmBytes / (2048u * 4u);
++            vm_write32(bsi + 4, ch <= 4u ? ch : ch == 6u ? 5u : ch == 7u ? 6u : ch == 8u ? 7u : ch);
+             vm_write32(bsi + 8, a->pcmBytes);
+         }
+         vm_write32(it + PCMITEM_BSI_INFO,   bsi);
+diff --git a/libs/codec/cellDmux.c b/libs/codec/cellDmux.c
+--- a/libs/codec/cellDmux.c
++++ b/libs/codec/cellDmux.c
+@@ -455,13 +455,17 @@
+     u32 dlen = plen - hlen;
+     DmuxEs* e = es_find(d, sid, sid == 0xBDu ? data[0] : 0);
+     if (!e) return 0;
+-    if (q[7] & 0x80) e->pts = e->lastPts = pes_ts(q + 9);
++    /* A PTS needs 5 header bytes, PTS+DTS 10 (patch 0073: read past the
++     * header before). CellDmuxAuInfoEx is CellDmuxAuInfo (RPCS3's model),
++     * so +8 auMaxSize stands for both. */
++    const int has_pts = (q[7] & 0x80) && q[8] >= 5, has_dts = (q[7] & 0x40) && q[8] >= 10;
++    if (has_pts) e->pts = e->lastPts = pes_ts(q + 9);
+     { static unsigned n_v, n_a;                 /* the first time stamps of each kind */
+       unsigned* n = e->kind == ES_AVC ? &n_v : &n_a;
+       if ((q[7] & 0xC0) && *n < 6) { (*n)++;
+           printf("[cellDmux] PES 0x%02X/0x%02X %u bytes: PTS %llu%s\n", sid, e->psid, dlen,
+-                 (unsigned long long)(q[7] & 0x80 ? pes_ts(q + 9) : 0), q[7] & 0x40 ? " (+DTS)" : ""); } }
+-    if (q[7] & 0x40) e->dts = pes_ts(q + 14);
++                 (unsigned long long)(has_pts ? pes_ts(q + 9) : 0), q[7] & 0x40 ? " (+DTS)" : ""); } }
++    if (has_dts) e->dts = pes_ts(q + 14);
+     if (sid == 0xBDu) {                       /* private_stream_id + 3 header bytes */
+         if (dlen < 4) return 0;
+         data += 4; dlen -= 4;
+@@ -768,9 +772,12 @@
+     Dmux* d = dmux_of(demuxerHandle);
+     if (!d) { pthread_mutex_unlock(&s_mx); return (s32)CELL_DMUX_ERROR_ARG; }
+     if (d->running) {
++        /* Wait until the DEMUX_DONE has been delivered (patch 0073): running
++         * drops before the callback, and other broadcasts woke this early. */
++        const u32 done0 = d->done_count;
+         d->reset_req = 1;
+         pthread_cond_broadcast(&s_cv);
+-        while (d->used && d->running && !d->quit) pthread_cond_wait(&s_cv, &s_mx);
++        while (d->used && d->done_count == done0 && !d->quit) pthread_cond_wait(&s_cv, &s_mx);
+     }
+     pthread_mutex_unlock(&s_mx);
+     return CELL_OK;
+diff --git a/libs/codec/cellVdec.c b/libs/codec/cellVdec.c
+--- a/libs/codec/cellVdec.c
++++ b/libs/codec/cellVdec.c
+@@ -71,6 +71,10 @@
+     u32 phHead, phCount;
+     u32 phInflight;     /* decoded, PICOUT not yet delivered */
+     u32 phTicks;        /* one picture, 90 kHz, from the stream's SPS (0 unknown) */
++    u8  phFrameMbsOnly; /* the SPS's frame_mbs_only_flag (1 until an SPS is seen) */
++    u64 phNum;          /* exact frame time = phNum / phDen ticks (patch 0073: */
++    u32 phDen;          /* 59.94 Hz is 1501.5, rounding drifted 91 ms a movie) */
++    u64 phAcc;          /* remainder carried between stamped pictures */
+     u32 auCount;        /* total AUs decoded */
+     u16 width;          /* configured resolution (0 = use default) */
+     u16 height;
+@@ -113,8 +117,10 @@
+                        (u64)(s64)msg_data, (u64)v->cbArg, 0, 0, 0, 0);
+ }
+ 
+-/* Callback-only path: the messages go out on a decoder thread of their own,
+- * in order, as libvdec sends them from its own thread (patch 0072). Sent on
++/* Callback-only path: the messages go out on a message thread, in order,
++ * off the DecodeAu caller's thread, as libvdec sends them from its own
++ * (patch 0072). One thread serves every vdec handle here, where libvdec has
++ * one per decoder (patch 0073 wording; BACKLOG). Sent on
+  * the DecodeAu caller's thread, a title whose decoder callback takes a lock
+  * the caller holds deadlocked: GT6's demuxer callback calls DecodeAu with its
+  * movie player's lwmutex held, and the PICOUT handler takes that lwmutex. */
+@@ -205,7 +211,8 @@
+         last = next ? next : last;
+     }
+ }
+-static u32 vdec_avc_frame_ticks(const u8* au, u32 size, u16* pw, u16* ph)
++static u32 vdec_avc_frame_ticks(const u8* au, u32 size, u16* pw, u16* ph, u8* pfmo,
++                                 u64* pnum, u32* pden)
+ {
+     for (u32 i = 0; i + 4 < size; i++) {
+         if (au[i] || au[i + 1] || au[i + 2] != 1 || (au[i + 3] & 0x1F) != 7) continue;
+@@ -234,6 +241,7 @@
+         vb_ue(&b); vb_u(&b, 1);
+         const u32 wmbs = vb_ue(&b) + 1u, hmap = vb_ue(&b) + 1u;
+         const u32 frame_mbs_only = vb_u(&b, 1);
++        if (pfmo) *pfmo = (u8)frame_mbs_only;
+         if (!frame_mbs_only) vb_u(&b, 1);
+         vb_u(&b, 1);
+         u32 cl = 0, cr = 0, ct = 0, cb = 0;
+@@ -251,6 +259,8 @@
+         if (!vb_u(&b, 1)) return 0;                    /* no timing info */
+         const u32 units = vb_u(&b, 32), scale = vb_u(&b, 32);
+         if (!units || !scale || b.bit > n * 8u) return 0;
++        if (pnum) *pnum = 180000ull * units;
++        if (pden) *pden = scale;
+         return (u32)((180000ull * units + scale / 2) / scale);   /* 2 ticks a frame (fields) */
+     }
+     return 0;
+@@ -437,6 +447,7 @@
+             memset(&s_vdec[i], 0, sizeof(VdecSlot));
+             s_vdec[i].in_use = 1;
+             s_vdec[i].codecType = codec_type;
++            s_vdec[i].phFrameMbsOnly = 1;
+             s_vdec[i].cbFunc = cb_ea ? vm_read32(cb_ea + 0) : 0;
+             s_vdec[i].cbArg  = cb_ea ? vm_read32(cb_ea + 4) : 0;
+             s_vdec[i].ff = vdec_ff_open(codec_type);
+@@ -619,7 +630,9 @@
+      * time, 3003 ticks (29.97 Hz) when the stream has none. */
+     if (v->codecType == CELL_VDEC_CODEC_TYPE_AVC && au.size) {
+         u16 sw = 0, sh = 0;
+-        const u32 t = vdec_avc_frame_ticks(vm_ptr8(au.startAddr), au.size, &sw, &sh);
++        u64 num = 0; u32 den = 0;
++        const u32 t = vdec_avc_frame_ticks(vm_ptr8(au.startAddr), au.size, &sw, &sh, &v->phFrameMbsOnly, &num, &den);
++        if (t && den) { v->phNum = num; v->phDen = den; }
+         if (sw && sh && (sw != v->width || sh != v->height)) {
+             printf("[cellVdec] handle %u: the stream's SPS gives %ux%u pictures\n", (u32)VDEC_HANDLE_OF(handle), sw, sh);
+             v->width = sw; v->height = sh;
+@@ -631,7 +644,13 @@
+     }
+     ph->pts       = au.pts == ~0ull ? v->nextPts : au.pts;
+     ph->dts       = au.dts == ~0ull ? ph->pts : au.dts;
+-    v->nextPts    = ph->pts + (v->phTicks ? v->phTicks : 3003u);
++    if (au.pts != ~0ull) v->phAcc = 0;               /* a stamped AU restarts the remainder */
++    if (v->phDen) {
++        v->phAcc += v->phNum;
++        v->nextPts = ph->pts + v->phAcc / v->phDen;
++        v->phAcc %= v->phDen;
++    } else
++        v->nextPts = ph->pts + (v->phTicks ? v->phTicks : 3003u);
+     ph->userData  = au.userData;
+     ph->status    = 0; /* OK */
+     ph->picFmt    = CELL_VDEC_PIC_FMT_YUV420P;
+@@ -650,23 +669,24 @@
+ /* Guest-resident pic items. cellVdecGetPicItem hands the title a POINTER to a
+  * CellVdecPicItem, so it has to live in guest memory, big-endian; writing
+  * &host_struct through the guest's out-pointer crashed Resistance: Fall of Man
+- * inside its PICOUT callback. One 0x100-byte block per decoder after cellAdec's
++ * inside its PICOUT callback. One 0x200-byte block per decoder after cellAdec's
+  * scratch (VM_HLE_INJECT_BASE + 0x40000..0x50000): the item at +0, the codec
+- * info it points to at +0x80.
++ * info it points to at +0x80 (CellVdecAvcInfo is 0x138 bytes; the blocks
++ * were 0x100 and the info ran into the next decoder's item, patch 0073).
+  *
+  * Guest CellVdecPicItem: +0x00 codecType, +0x04 startAddr, +0x08 size,
+  * +0x0C u8 auNum, +0x10 auPts[2] {upper,lower}, +0x20 auDts[2],
+  * +0x30 u64 auUserData[2], +0x40 status, +0x44 attr (0 normal, 1 skipped),
+  * +0x48 picInfo. CellVdecAvcInfo and CellVdecMpeg2Info both begin with
+  * u16 horizontalSize, u16 verticalSize; the rest of the info block is zero. */
+-#define VDEC_ITEM_EA(h)  (VM_HLE_INJECT_BASE + 0x50000u + (u32)(h) * 0x100u)
++#define VDEC_ITEM_EA(h)  (VM_HLE_INJECT_BASE + 0x50000u + (u32)(h) * 0x200u)
+ #define VDEC_INFO_EA(h)  (VDEC_ITEM_EA(h) + 0x80u)
+ 
+ static void vdec_write_item(CellVdecHandle handle, const CellVdecPicItem* p)
+ {
+     const VdecSlot* v = &s_vdec[handle];
+     u32 it = VDEC_ITEM_EA(handle), info = VDEC_INFO_EA(handle);
+-    for (u32 o = 0; o < 0x100; o += 4) vm_write32(it + o, 0);
++    for (u32 o = 0; o < 0x200; o += 4) vm_write32(it + o, 0);
+     vm_write32(it + 0x00, v->codecType);
+     vm_write32(it + 0x04, p->startAddr);
+     vm_write32(it + 0x08, p->size);
+@@ -687,6 +707,39 @@
+     vm_write16(info + 2, p->height);
+ }
+ 
++/* CellVdecAvcInfo's stream fields (patch 0073). Layout as the SDK's
++ * (RPCS3's cellVdec.h models the same one; GT6's player reads +0x13 and
++ * +0x1C): +0x04 u8 pictureType[2], +0x06 idrPictureFlag, +0x07
++ * aspect_ratio_idc, +0x08 u16 sar_height, +0x0A sar_width, +0x0C pic_struct,
++ * +0x0E s16 picOrderCount[2], +0x12 vui_parameters_present_flag, +0x13
++ * frame_mbs_only_flag, +0x14..+0x1A video signal fields, +0x1B
++ * timing_info_present_flag, +0x1C frameRateCode, +0x1D fixed_frame_rate_flag,
++ * +0x1E low_delay_hrd_flag, +0x1F entropy_coding_mode_flag, +0x20 u16
++ * nalUnitPresentFlags, +0x22 ccDataLength[2], +0x24 ccData[2][128], +0x128
++ * u64 reserved[2]; 0x138 bytes. A player paces its pictures by frameRateCode
++ * (CELL_VDEC_AVC_FRC_*: 0 23.976, 1 24, 2 25, 3 29.97, 4 30, 5 50, 6 59.94,
++ * 7 60); left 0, a 59.94 Hz stream was shown at 23.976 Hz against its own
++ * audio clock, and GT6's movie stopped after 2.4 s once its picture queue
++ * and the demuxer's video queue were full and no more audio could come.
++ * ticks: one frame in 90 kHz ticks from the SPS's VUI timing (0: none). */
++static void vdec_write_avc_info(CellVdecHandle handle, u32 ticks, u8 frame_mbs_only)
++{
++    static const u32 frc_ticks[8] = { 3754, 3750, 3600, 3003, 3000, 1800, 1502, 1500 };
++    u32 info = VDEC_INFO_EA(handle);
++    u8 code = 0, best_set = 0;
++    u32 best = ~0u;
++    for (u8 c = 0; ticks && c < 8; c++) {
++        u32 d = ticks > frc_ticks[c] ? ticks - frc_ticks[c] : frc_ticks[c] - ticks;
++        if (d < best) { best = d; code = c; best_set = 1; }
++    }
++    vm_write8(info + 0x0C, 0);                         /* pic_struct: frame */
++    vm_write8(info + 0x12, best_set);                  /* VUI present (timing came from it) */
++    vm_write8(info + 0x13, frame_mbs_only);
++    vm_write8(info + 0x1B, best_set);                  /* timing_info_present_flag */
++    vm_write8(info + 0x1C, code);                      /* frameRateCode */
++    vm_write8(info + 0x1D, best_set);                  /* fixed_frame_rate_flag */
++}
++
+ /* The decoder path also reports the picture type.
+  * ASSUMPTION (field order of the SDK's CellVdecAvcInfo / CellVdecMpeg2Info,
+  * not yet checked against a title):
+@@ -702,6 +755,7 @@
+         vm_write8(info + 0x04, (u8)(t >= 1 && t <= 3 ? t - 1 : 3));
+         vm_write8(info + 0x05, 3);
+         vm_write8(info + 0x06, (u8)(q->key && t == 1));
++        vdec_write_avc_info(handle, q->frameTicks, 1);
+     } else if (s_vdec[handle].codecType == CELL_VDEC_CODEC_TYPE_MPEG2) {
+         /* CellVdecMpeg2Info: +4 aspect_ratio_information, +5 frame_rate_code,
+          * +6 progressive_sequence. GoW:A's player paces pictures by
+@@ -752,6 +806,11 @@
+         return (s32)CELL_VDEC_ERROR_EMPTY;
+     }
+     vdec_write_item(handle, &v->phPics[v->phHead]);
++    if (v->codecType == CELL_VDEC_CODEC_TYPE_AVC) {
++        vm_write8(VDEC_INFO_EA(handle) + 0x04, 3);     /* pictureType: unknown (no decoding) */
++        vm_write8(VDEC_INFO_EA(handle) + 0x05, 3);
++        vdec_write_avc_info(handle, v->phTicks, v->phFrameMbsOnly);
++    }
+     VDEC_UNLOCK();
+     vm_write32(out, VDEC_ITEM_EA(handle));
+     return CELL_OK;
+diff --git a/tests/test_pamf_header_dmux.c b/tests/test_pamf_header_dmux.c
+--- a/tests/test_pamf_header_dmux.c
++++ b/tests/test_pamf_header_dmux.c
+@@ -517,12 +517,20 @@
+     CHECK(vm_base[info] == 0x07 && vm_base[info + 1] == 0x80 && vm_base[info + 2] == 0x04 && vm_base[info + 3] == 0x38,
+           "0072 vdec: the SPS's displayed size, 1920 x 1080");
+     CHECK(tr32(item + 0x14) == 90000, "0072 vdec: picture 1 keeps its PTS");
++    /* Patch 0073: CellVdecAvcInfo carries the stream's frame rate (VUI
++     * 1001/120000 = 59.94 Hz: CELL_VDEC_AVC_FRC_60000DIV1001 = 6) and the
++     * SPS's frame_mbs_only_flag; GT6 paces its movie by them. */
++    CHECK(vm_base[info + 0x1C] == 6 && vm_base[info + 0x1B] == 1 && vm_base[info + 0x1D] == 1,
++          "0073 vdec: frameRateCode 59.94 (6), timing info present, fixed rate");
++    CHECK(vm_base[info + 0x13] == 1 && vm_base[info + 0x12] == 1 && vm_base[info + 0x0C] == 0 && vm_base[info + 0x04] == 3,
++          "0073 vdec: frame_mbs_only_flag from the SPS, VUI present, frame picture, type unknown");
+     be32w(fmt, 1); be32w(fmt + 4, 0); vm_base[fmt + 8] = 0x7F;
+     memset(vm_base + pic, 0xAA, 1920 * 1080 * 4 + 16);
+     CHECK(cellVdecGetPicture(hh, (const void*)(uintptr_t)fmt, (void*)(uintptr_t)pic) == CELL_OK &&
+           vm_base[pic + 3] == 0x7F && vm_base[pic] == 0 && vm_base[pic + 1920 * 1080 * 4 - 1] == 0x7F &&
+           vm_base[pic + 1920 * 1080 * 4] == 0xAA, "0072 vdec: RGBA32 black, alpha in byte 3, exactly 1920 x 1080 x 4 bytes");
+     CHECK(cellVdecGetPicItem(hh, (const CellVdecPicItem**)(uintptr_t)it) == CELL_OK &&
+-          tr32(tr32(it) + 0x14) == 90000 + 1502, "0072 vdec: picture 2, without a PTS, is stamped one SPS frame (1502 ticks) later");
++          tr32(tr32(it) + 0x14) == 90000 + 1501,
++          "0072/0073 vdec: picture 2, without a PTS, is stamped one SPS frame later (1501.5 ticks: 1501, the half carried)");
+     cellVdecClose(hh);
+ }
+diff --git a/runtime/spu/tests/test_spu_workload_masked.c b/runtime/spu/tests/test_spu_workload_masked.c
+--- a/runtime/spu/tests/test_spu_workload_masked.c
++++ b/runtime/spu/tests/test_spu_workload_masked.c
+@@ -14,6 +14,15 @@
+ #include "../spu_workload.c"
+ #include <assert.h>
+ 
++/* spu_workload.c enters jobs through the interpreter's spu_dispatch (patch
++ * 0008); this test registers and looks up images and never runs a job, so a
++ * stub stands in for spu_interp.c (patch 0073: the runner failed to link). */
++void spu_dispatch(spu_context* ctx, uint32_t target)
++{
++    (void)ctx; (void)target;
++    assert(!"no SPU job runs in this test");
++}
++
+ /* The rest of spu_workload.c (dispatch, SPURS jobs, the policy-module runner)
+  * is outside this fixture. */
+ uint8_t* vm_base;

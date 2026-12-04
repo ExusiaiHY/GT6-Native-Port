@@ -1,0 +1,64 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] rsx engine: RSX_ENGINE_PASS_DUMP_VERTS, a draw's vertex inputs
+ in the pass dump
+
+Upstream: not yet submitted; written to be upstreamed (generic, diagnostic)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0078)
+
+What: with RSX_ENGINE_PASS_DUMP_DRAWS=1 and RSX_ENGINE_PASS_DUMP_VERTS=1,
+each draw's line in draws.txt also gets the immediate vertex count, each
+enabled vertex attribute array's raw SET_VERTEX_DATA_ARRAY_FORMAT and OFFSET
+with its first 16 bytes, and the constant value of attributes 0-7 that no
+array feeds, the first four immediate vertices' attributes 0-3, and the
+write counts of the vertex-data methods for attribute 3. Off by default; draws.txt is unchanged without the variable.
+
+Test: none for the log; tools/test_color_feedback_engine.py still passes.
+---
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 0a3deb99..d0985920 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -3728,6 +3728,41 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
+                 else fprintf(s_pd.draws_log, " unmapped");
+             }
+         }
++        /* RSX_ENGINE_PASS_DUMP_VERTS=1: each vertex attribute array's raw
++         * SET_VERTEX_DATA_ARRAY_FORMAT and OFFSET with its first 16 bytes, the
++         * constant value of attributes no array feeds, and the immediate
++         * vertex count: what a draw's vertex inputs are made of. */
++        { static int verts = -1;
++          if (verts < 0) { const char* e = getenv("RSX_ENGINE_PASS_DUMP_VERTS"); verts = e && *e == '1'; }
++          if (verts) {
++              fprintf(s_pd.draws_log, " | imm %u", dc.n_immediate);
++              /* The first immediate vertices' attributes 0-3, and which
++               * vertex-data methods have written attribute 3 so far. */
++              for (u32 v = 0; v < dc.n_immediate && v < 4u; v++)
++                  for (u32 a = 0; a < 4; a++)
++                      fprintf(s_pd.draws_log, " v%u.a%u(%g %g %g %g)", v, a, dc.immediate[v][a][0],
++                              dc.immediate[v][a][1], dc.immediate[v][a][2], dc.immediate[v][a][3]);
++              { static const struct { u32 m; const char* n; } km[] = {
++                    {0x1C30u, "4F"}, {0x194Cu, "4UB"}, {0x1E4Cu, "1F"}, {0x1898u, "2F"},
++                    {0x1530u, "3F"}, {0x190Cu, "2S"}, {0x1998u, "4S"}, {0x0A98u, "S4S"} };
++                fprintf(s_pd.draws_log, " a3-methods");
++                for (u32 k = 0; k < sizeof km / sizeof km[0]; k++)
++                    if (g.rsx.seen[km[k].m >> 2]) fprintf(s_pd.draws_log, " %s:%u", km[k].n, g.rsx.seen[km[k].m >> 2]); }
++              for (u32 a = 0; a < 16; a++) {
++                  const u32 fmt = rsx_dsp_reg(&g.rsx, 0x1740 + a * 4u);
++                  if ((fmt >> 4) & 0xFu) {
++                      const u32 off = rsx_dsp_reg(&g.rsx, 0x1680 + a * 4u);
++                      const u8* p = eng_guest_ptr(NULL, (off >> 31) ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL,
++                                                  off & 0x7FFFFFFFu, 16u);
++                      fprintf(s_pd.draws_log, " a%u fmt %08X off %08X", a, fmt, off);
++                      if (p) { fprintf(s_pd.draws_log, " ="); for (u32 b = 0; b < 16; b++) fprintf(s_pd.draws_log, "%02X", p[b]); }
++                  } else if (a < 8) {
++                      float v[4];
++                      rsx_dsp_vertex_default(&g.rsx, a, v);
++                      fprintf(s_pd.draws_log, " c%u (%g %g %g %g)", a, v[0], v[1], v[2], v[3]);
++                  }
++              }
++          } }
+         fprintf(s_pd.draws_log, "\n");
+     }
+     if (s_pd.draws++) return;
+

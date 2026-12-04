@@ -1,0 +1,442 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] rsx: honour SET_WINDOW_OFFSET; overlapping colour surfaces
+ take each other's newer draws (color_target_copy)
+
+Upstream: not yet submitted; written to be upstreamed (generic, no title names
+in the code paths)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0088)
+
+What:
+- rsx_dispatch.c: rsx_dsp_get_surface applies SET_WINDOW_OFFSET (0x02B8, x in
+  the low half, y in the high half): every colour surface and the zeta start y
+  rows of their pitch and x texels further on. Behaviour follows RPCS3, which
+  moves the surface addresses the same way. Before, the register was ignored.
+- rsx_draw_engine.c: overlapping colour surfaces (one location, format, pitch,
+  guest bytes per pixel and sample grid) are one memory on the RSX, but the
+  engine keeps a host target per address. Each surface now records the
+  rectangle its own draws and clears covered since its first write this frame;
+  before a surface is bound as a target (A and MRT members) or sampled, it
+  takes, oldest first, the part of that rectangle of every newer overlapping
+  surface that lies over it (positions taken from the lower of the two bases,
+  which need not be a multiple of the pitch), through a new optional backend call
+  color_target_copy, then counts as written. A taken rectangle is not taken
+  again. Behaviour follows RPCS3's surface store (overlapping newer surfaces'
+  contents are inherited). "[rsx engine] overlapping surfaces after N frames:
+  copies M" every 600 frames. Without the backend call nothing changes.
+- rsx_draw_engine.h: color_target_copy (appended last).
+- rsx_metal_backend.m: color_target_copy as a blit record in command order
+  (the snapshot record with a destination origin and size), scaled to the
+  host targets.
+- tests/test_color_feedback_engine.c: window offset on colour and zeta; a
+  surface inside a newer one takes its rows; the containing surface takes
+  exactly the inner draw's rectangle at its place, once; a sampled surface
+  takes it first; other pitch, disjoint rows, other format or no backend call
+  copy nothing; GT6's cube shape (a base not aligned to the pitch, faces with
+  window offset k) reaches the whole target at k*529+1.
+
+Why: Gran Turismo 6 renders a 258x258 border reflection cube face by face:
+face k into a target at base + k * 0xA5000 with window offset y = k (so face
+k starts at the cube's face stride, 529 rows of 1280 bytes), then draws the
+whole 258x3174 target at the base (its mip chain) and samples it as the cube.
+The faces 1-5 drawn into their own targets never reached the base target:
+faces 1-5 read black, and the car paint, which divides its reflection by the
+reflection's alpha, went black (0/0, written as 0) wherever its reflection
+vector pointed into them. Limits: only the rectangle drawn since the
+surface's first write this frame, until one surface has taken it; serials are
+per surface, so an older inner draw could be copied over a newer outer draw
+in the same rectangle (not seen).
+
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -508,6 +508,26 @@
+     out->zeta_offset   = rsx_dsp_reg(rsx, M_ZETA_OFFSET);
+     out->zeta_pitch    = rsx_dsp_reg(rsx, M_ZETA_PITCH);
+     out->zeta_location = dma_to_location(rsx_dsp_reg(rsx, M_DMA_ZETA));
++
++    /* SET_WINDOW_OFFSET (0x02B8: x in the low half, y in the high half) moves
++     * where the raster lands: every colour surface and the zeta start y rows
++     * of their pitch and x texels further on (behaviour follows RPCS3, which
++     * moves the surface addresses the same way). Gran Turismo 6 draws face k
++     * of a 258x258 cube with y = k, so that face k lands at the cube's face
++     * stride; ignoring it put each face k rows short. */
++    const u32 wo = rsx_dsp_reg(rsx, 0x02B8u);
++    if (wo) {
++        const u32 wx = wo & 0xFFFFu, wy = wo >> 16;
++        static const u8 color_bpp[32] = {
++            0, 2, 2, 2, 4, 4, 0, 0, 4, 1, 2, 8, 16, 4, 4, 4, 4,
++        };
++        const u32 cbpp = color_bpp[out->color_format & 0x1Fu];
++        for (u32 i = 0; i < 4; i++)
++            if (out->color_pitch[i])
++                out->color_offset[i] += wy * out->color_pitch[i] + wx * cbpp;
++        if (out->zeta_pitch)
++            out->zeta_offset += wy * out->zeta_pitch + wx * (out->depth_format == 1u ? 2u : 4u);
++    }
+ }
+ 
+ void rsx_dsp_get_viewport(const rsx_dispatch* rsx, rsx_dsp_viewport* out)
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -123,6 +123,11 @@
+     u64 b_serial;           /* color_serial when a border read last stored   */
+     u32 b_lo, b_hi;         /* the whole rows [b_lo, b_hi) stored then       */
+     u32 put_seen;           /* its display buffer's SPU PUT count then       */
++    u32 gbpp;               /* guest bytes per pixel of its colour format    */
++    /* What this surface's own draws and clears covered since its first write
++     * this frame, [x0, x1) x [y0, y1) in its pixels (empty when x1 <= x0); a
++     * surface overlapping it takes that rectangle (eng_take_overlaps). */
++    u32 own_frame, own_x0, own_y0, own_x1, own_y1;
+ } eng_surface;
+ 
+ typedef struct {
+@@ -195,6 +200,7 @@
+     rsx_dispatch rsx;
+ 
+     eng_surface surfaces[ENG_MAX_SURFACES];
++    u64 overlap_copies;     /* copies between overlapping surfaces taken */
+     u32 n_surfaces;
+     eng_zdepth zdepths[ENG_MAX_ZDEPTHS];
+     u32 n_zdepths;
+@@ -830,6 +836,102 @@
+  * vtable path's target_for binds by. Resolution stops at the first member
+  * that cannot be created, as that path stops at the first gap. Returns how
+  * many were resolved, or 0. */
++static void eng_scissor_rect(const rsx_dsp_surface* sf, u32 w, u32 h, u32 out[4]);
++
++/* Guest bytes per pixel of a SET_SURFACE_FORMAT colour format (0 for none). */
++static u32 eng_color_format_bpp(u32 color_format)
++{
++    static const u8 bpp[32] = { 0, 2, 2, 2, 4, 4, 0, 0, 4, 1, 2, 8, 16, 4, 4, 4, 4 };
++    return bpp[color_format & 0x1Fu];
++}
++
++/* Overlapping colour surfaces are one memory on the RSX. The engine keeps a
++ * host target per (location, offset, format), so a target whose rows lie
++ * inside another's (or cross them) never saw the other's draws. Before a
++ * surface is bound as a target or sampled, it takes, by an ordered GPU copy,
++ * what each newer surface of the same location, format, pitch and sample
++ * grid drew this frame where the two overlap (behaviour follows RPCS3's
++ * surface store, which inherits overlapping newer surfaces' contents).
++ * Gran Turismo 6 draws faces 1-5 of a 258-wide cube into targets inside a
++ * 258x3174 target, then draws that target's mip chain and samples it as the
++ * cube; without this, faces 1-5 were black, and the car paint, which divides
++ * the reflection by its alpha, went black wherever it reflected them.
++ *
++ * Limits (BACKLOG): only the rectangle a surface drew since its first write
++ * this frame, and only until another surface has taken it; a surface that
++ * drew there earlier than the taker's own later draws would be copied over
++ * them (the serials are per surface, not per pixel). */
++static void eng_take_overlaps(u32 slot)
++{
++    if (!g.be || !g.be->color_target_copy || slot >= g.n_surfaces) return;
++    eng_surface* d = &g.surfaces[slot];
++    const u32 bpp = d->gbpp;
++    if (!d->handle || !d->pitch || !bpp || d->location == ENG_LOCATION_NO_COLOUR) return;
++    const u32 p = d->pitch, row_px = p / bpp;
++    if (d->w > row_px) return;
++    u32 src[ENG_MAX_SURFACES], n = 0;
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        const eng_surface* s = &g.surfaces[i];
++        if (i == slot || !s->handle || s->location != d->location || s->fmt != d->fmt ||
++            s->pitch != p || s->gbpp != bpp || s->aa_grid != d->aa_grid ||
++            s->color_serial <= d->color_serial || s->own_frame != g.frames ||
++            s->own_x1 <= s->own_x0 || s->own_y1 <= s->own_y0 || s->w > row_px)
++            continue;
++        u32 k = n++;                              /* oldest first */
++        while (k && g.surfaces[src[k - 1]].color_serial > s->color_serial) { src[k] = src[k - 1]; k--; }
++        src[k] = i;
++    }
++    int took = 0;
++    for (u32 j = 0; j < n; j++) {
++        eng_surface* s = &g.surfaces[src[j]];
++        /* Both in pixels from the lower of the two bases, rows `p` bytes apart; the
++         * bases need not be row-aligned to each other's first column. */
++        const u32 base = s->offset < d->offset ? s->offset : d->offset;
++        const u32 so = s->offset - base, dof = d->offset - base;
++        if ((so % p) % bpp || (dof % p) % bpp) continue;
++        const u64 sx0 = (so % p) / bpp, sy0 = so / p, dx0 = (dof % p) / bpp, dy0 = dof / p;
++        if (sx0 + s->w > row_px || dx0 + d->w > row_px) continue;   /* rows that wrap */
++        const u64 ax0 = sx0 + s->own_x0, ax1 = sx0 + s->own_x1;
++        const u64 ay0 = sy0 + s->own_y0, ay1 = sy0 + s->own_y1;
++        const u64 ix0 = ax0 > dx0 ? ax0 : dx0, ix1 = ax1 < dx0 + d->w ? ax1 : dx0 + d->w;
++        const u64 iy0 = ay0 > dy0 ? ay0 : dy0, iy1 = ay1 < dy0 + d->h ? ay1 : dy0 + d->h;
++        if (ix1 <= ix0 || iy1 <= iy0) continue;
++        if (g.be->color_target_copy(g.be->user, d->handle, (u32)(ix0 - dx0), (u32)(iy0 - dy0),
++                                    s->handle, (u32)(ix0 - sx0), (u32)(iy0 - sy0),
++                                    (u32)(ix1 - ix0), (u32)(iy1 - iy0), d->w, d->h, s->w, s->h)) {
++            took = 1;
++            g.overlap_copies++;
++            s->own_x1 = s->own_x0;                /* taken: not again */
++        }
++    }
++    if (took) {
++        d->color_serial = ++g.write_serial;
++        d->write_frame = g.frames;
++        d->guest_dirty = 1;
++    }
++}
++
++/* Record that a draw or clear of this surface covered the guest scissor
++ * inside its clip (eng_take_overlaps). */
++static void eng_surface_own(u32 slot, const rsx_dsp_surface* sf)
++{
++    eng_surface* s = &g.surfaces[slot];
++    const u32 cw = sf->clip_w && sf->clip_w < s->w ? sf->clip_w : s->w;
++    const u32 ch = sf->clip_h && sf->clip_h < s->h ? sf->clip_h : s->h;
++    u32 r[4];
++    eng_scissor_rect(sf, cw, ch, r);
++    if (!r[2] || !r[3]) return;
++    if (s->own_frame != g.frames || s->own_x1 <= s->own_x0 || s->own_y1 <= s->own_y0) {
++        s->own_frame = g.frames;
++        s->own_x0 = r[0]; s->own_y0 = r[1]; s->own_x1 = r[0] + r[2]; s->own_y1 = r[1] + r[3];
++        return;
++    }
++    if (r[0] < s->own_x0) s->own_x0 = r[0];
++    if (r[1] < s->own_y0) s->own_y0 = r[1];
++    if (r[0] + r[2] > s->own_x1) s->own_x1 = r[0] + r[2];
++    if (r[1] + r[3] > s->own_y1) s->own_y1 = r[1] + r[3];
++}
++
+ static int eng_take_guest_writes(u32 slot);
+ static void eng_take_guest_writes_for_store(u32 slot);
+ static void eng_retag(u32 slot);
+@@ -869,7 +971,9 @@
+                                       sf.clip_w, sf.clip_h, fmt, sf.color_pitch[sel], aa_grid);
+     if (first == ENG_INVALID) return 0;
+     g.surfaces[first].pitch = sf.color_pitch[sel];
++    g.surfaces[first].gbpp = eng_color_format_bpp(sf.color_format);
+     eng_take_guest_writes(first);
++    eng_take_overlaps(first);
+     /* A target bound with pitch 0 (the register's reset value: nothing has
+      * set it yet) cannot be told apart from another layout at the same
+      * address; say when, so it can be traced (batch 13 review M-3). */
+@@ -895,7 +999,9 @@
+                                          sf.color_pitch[i + 1], aa_grid);
+         if (slot == ENG_INVALID) break;
+         g.surfaces[slot].pitch = sf.color_pitch[i + 1];
++        g.surfaces[slot].gbpp = eng_color_format_bpp(sf.color_format);
+         eng_take_guest_writes(slot);
++        eng_take_overlaps(slot);
+         /* A set naming one buffer twice would attach the same target twice,
+          * which no host API allows. */
+         int seen = 0;
+@@ -3161,6 +3267,7 @@
+         if (at != ENG_INVALID) {
+             surface_at = (int)at;
+             g.surfaces[at].last_use = g.frames;
++            eng_take_overlaps(at);
+             /* A current attachment requires an ordered immutable copy; it
+              * cannot be sampled directly while the host pass writes it. */
+             for (u32 k = 0; k < n_targets; k++) if (target_slots[k] == at) own = 1;
+@@ -4205,7 +4312,10 @@
+      * evidence that the decompile-translate-compile path worked. */
+     if (!pipeline_is_fixed) g.guest_draws++;
+ 
+-    if (rs.color_mask) eng_surfaces_wrote(targets, n_targets);
++    if (rs.color_mask) {
++        eng_surfaces_wrote(targets, n_targets);
++        for (u32 i = 0; i < n_targets; i++) eng_surface_own(targets[i], &sf);
++    }
+     if (zslot != ENG_INVALID && rs.depth_test && rs.depth_write) {
+         g.zdepths[zslot].had_write = 1;
+         eng_zdepth_wrote(zslot, &sf);
+@@ -4261,7 +4371,10 @@
+                 g.be->clear_color(g.be->user, s->handle, rgba);
+             wrote = 1;
+         }
+-        if (wrote) eng_surfaces_wrote(targets, n_targets);
++        if (wrote) {
++            eng_surfaces_wrote(targets, n_targets);
++            for (u32 i = 0; i < n_targets; i++) eng_surface_own(targets[i], &sf);
++        }
+     }
+     if (mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) {
+         const u32 zslot = eng_zdepth_get(sf.zeta_location, sf.zeta_offset,
+@@ -4385,6 +4498,8 @@
+             (unsigned long long)g.reads_b, (unsigned long long)g.reads_b_stored,
+             (unsigned long long)g.reads_b_bytes, (unsigned long long)g.reads_b_clean,
+             (unsigned long long)g.reads_b_refused, (unsigned long long)g.reads_b_plain);
++    fprintf(stderr, "[rsx engine] overlapping surfaces after %u frames: copies %llu\n",
++            g.frames, (unsigned long long)g.overlap_copies);
+     fprintf(stderr, "[rsx engine] draws dropped after %u frames: fetch %llu mixed %llu"
+                     " topology %llu empty %llu target %llu pipeline %llu texture %llu,"
+                     " pipelines %u, memory %llu, shared surfaces %llu, stale siblings %llu\n",
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -333,6 +333,20 @@
+      * cannot; NULL leaves such a cube to guest memory. Appended last. */
+     u32 (*color_snapshot_cube)(void* user, const u32 faces[6], u32 w, u32 h,
+                                u32 full_w, u32 full_h);
++
++    /* Optional. Copy the w x h guest pixels at (src_x, src_y) of colour target
++     * src to (dst_x, dst_y) of colour target dst, in command order (after
++     * every draw recorded before it, before every draw after it). Both are of
++     * one format; dst_full_w x dst_full_h and src_full_w x src_full_h are the
++     * targets' guest sizes, which the host may store scaled. Used when two
++     * colour surfaces overlap in guest memory (one memory on the RSX): the one
++     * bound or sampled takes what the newer one drew there. Returns 0 when it
++     * cannot; NULL leaves overlapping surfaces apart, as before. Appended
++     * last. */
++    int (*color_target_copy)(void* user, u32 dst, u32 dst_x, u32 dst_y,
++                             u32 src, u32 src_x, u32 src_y, u32 w, u32 h,
++                             u32 dst_full_w, u32 dst_full_h,
++                             u32 src_full_w, u32 src_full_h);
+ } rsx_draw_backend;
+ 
+ /* ---- the engine --------------------------------------------------------- */
+--- a/libs/video/rsx_metal_backend.m
++++ b/libs/video/rsx_metal_backend.m
+@@ -2577,6 +2577,10 @@
+     float clear_depth;
+     u8    clear_stencil;
+     u32   resolve_dst;          /* snapshot/resolve destination texture */
++    /* A snapshot record that copies into an existing colour target
++     * (eng_color_target_copy): the destination origin and the copied size,
++     * in host texels; copy_wh 0 keeps the snapshot's "the whole of dst". */
++    u32   dst_xy[2], copy_wh[2];
+     /* Polygon offset in Metal's terms (setDepthBias:slopeScale:clamp:),
+      * dynamic encoder state like the stencil reference. */
+     float depth_bias, depth_slope;
+@@ -3291,6 +3295,41 @@
+     return copy;
+ }
+ 
++/* Copy w x h guest pixels between two colour targets in command order
++ * (rsx_draw_backend.color_target_copy): overlapping guest surfaces. Each
++ * rectangle is scaled to its target's host extent; refused (0) when the
++ * scaled sizes differ, the formats or sample counts differ, or it falls
++ * outside either target. */
++static int eng_color_target_copy(void* user, u32 dst_h, u32 dx, u32 dy, u32 src_h, u32 sx, u32 sy,
++                                 u32 w, u32 h, u32 dfw, u32 dfh, u32 sfw, u32 sfh)
++{
++    (void)user;
++    id<MTLTexture> src = eng_obj(src_h);
++    id<MTLTexture> dst = eng_obj(dst_h);
++    if (!src || !dst || src == dst || !w || !h || !dfw || !dfh || !sfw || !sfh ||
++        [src textureType] != MTLTextureType2D || [dst textureType] != MTLTextureType2D ||
++        [src sampleCount] != 1 || [dst sampleCount] != 1 ||
++        [src pixelFormat] != [dst pixelFormat] || s_eng_rec_count >= ENG_MAX_RECORDS)
++        return 0;
++    const u64 hsx = ((u64)sx * [src width]) / sfw, hsy = ((u64)sy * [src height]) / sfh;
++    const u64 hsw = ((u64)w * [src width]) / sfw, hsh = ((u64)h * [src height]) / sfh;
++    const u64 hdx = ((u64)dx * [dst width]) / dfw, hdy = ((u64)dy * [dst height]) / dfh;
++    const u64 hdw = ((u64)w * [dst width]) / dfw, hdh = ((u64)h * [dst height]) / dfh;
++    if (!hsw || !hsh || hsw != hdw || hsh != hdh ||
++        hsx + hsw > [src width] || hsy + hsh > [src height] ||
++        hdx + hdw > [dst width] || hdy + hdh > [dst height])
++        return 0;
++    EngRecord* r = &s_eng_rec[s_eng_rec_count++];
++    memset(r, 0, sizeof *r);
++    r->kind = ENG_REC_COLOR_SNAPSHOT;
++    r->rt[0] = src_h;
++    r->resolve_dst = dst_h;
++    r->sc[0] = (u32)hsx; r->sc[1] = (u32)hsy;
++    r->dst_xy[0] = (u32)hdx; r->dst_xy[1] = (u32)hdy;
++    r->copy_wh[0] = (u32)hsw; r->copy_wh[1] = (u32)hsh;
++    return 1;
++}
++
+ /* A cube of the six faces' top-left w x h (full_w x full_h is each whole
+  * face surface, all of one size and format), scaled like
+  * eng_color_snapshot_rect; one copy record per face, sc[2] its slice. */
+@@ -4272,8 +4311,11 @@
+             /* sc[0], sc[1]: the rectangle's origin in the source
+              * (eng_color_snapshot_region); 0, 0 otherwise. sc[2]: the
+              * destination slice, a cube face (eng_color_snapshot_cube). */
+-            if (!src || !dst || r->sc[0] + [dst width] > [src width] ||
+-                r->sc[1] + [dst height] > [src height] || [src pixelFormat] != [dst pixelFormat] ||
++            const NSUInteger cw = r->copy_wh[0] ? r->copy_wh[0] : (dst ? [dst width] : 0);
++            const NSUInteger ch = r->copy_wh[0] ? r->copy_wh[1] : (dst ? [dst height] : 0);
++            if (!src || !dst || r->sc[0] + cw > [src width] ||
++                r->sc[1] + ch > [src height] || [src pixelFormat] != [dst pixelFormat] ||
++                r->dst_xy[0] + cw > [dst width] || r->dst_xy[1] + ch > [dst height] ||
+                 r->sc[2] >= ([dst textureType] == MTLTextureTypeCube ? 6u : 1u)) {
+                 /* The copy is already bound to its draw: it is sampled blank.
+                  * The snapshot calls check the same bounds when they record,
+@@ -4292,9 +4334,9 @@
+             s_ft_copies++;
+             [copy copyFromTexture:src sourceSlice:0 sourceLevel:0
+                    sourceOrigin:MTLOriginMake(r->sc[0], r->sc[1], 0)
+-                     sourceSize:MTLSizeMake([dst width], [dst height], 1)
++                     sourceSize:MTLSizeMake(cw, ch, 1)
+                       toTexture:dst destinationSlice:r->sc[2] destinationLevel:0
+-              destinationOrigin:MTLOriginMake(0, 0, 0)];
++              destinationOrigin:MTLOriginMake(r->dst_xy[0], r->dst_xy[1], 0)];
+             [copy endEncoding];
+             continue;
+         }
+@@ -5012,6 +5054,7 @@
+     .color_snapshot       = eng_color_snapshot,
+     .color_snapshot_rect  = eng_color_snapshot_rect,
+     .color_snapshot_region = eng_color_snapshot_region,
++    .color_target_copy = eng_color_target_copy,
+     .color_snapshot_cube   = eng_color_snapshot_cube,
+     .depth_as_color       = eng_depth_as_color,
+     .pipeline_create      = eng_pipeline_create,
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -19,6 +19,11 @@
+ static u32 snap_region(void* user,u32 src,u32 x,u32 y,u32 w,u32 h,u32 fw,u32 fh){(void)user;(void)fw;(void)fh;region_src=src;region_copies++;region_x=x;region_y=y;region_w=w;region_h=h;return stub_handle();}
+ static u32 snap_rect(void* user,u32 src,u32 w,u32 h,u32 fw,u32 fh){(void)user;rect_src=src;rect_copies++;rect_w=w;rect_h=h;rect_fw=fw;rect_fh=fh;return rect_seen=stub_handle();}
+ static unsigned cube_copies; static u32 cube_faces[6], cube_w, cube_fw;
++/* color_target_copy (overlapping surfaces): every copy the engine asks for, in order. */
++typedef struct { u32 dst, dx, dy, src, sx, sy, w, h; } ovl_copy;
++static ovl_copy ovl[16]; static unsigned n_ovl;
++static int ovl_copy_fn(void* user,u32 dst,u32 dx,u32 dy,u32 src,u32 sx,u32 sy,u32 w,u32 h,u32 dfw,u32 dfh,u32 sfw,u32 sfh){(void)user;(void)dfw;(void)dfh;(void)sfw;(void)sfh;if(n_ovl<16)ovl[n_ovl]=(ovl_copy){dst,dx,dy,src,sx,sy,w,h};n_ovl++;return 1;}
++static u32 slot_handle(void){u32 tr[4];eng_current_target_set(tr);return g.surfaces[tr[0]].handle;}
+ static u32 snap_cube(void* user,const u32 faces[6],u32 w,u32 h,u32 fw,u32 fh){(void)user;(void)h;(void)fh;cube_copies++;memcpy(cube_faces,faces,sizeof cube_faces);cube_w=w;cube_fw=fw;return stub_handle();}
+ static char a2c_ps[65536];
+ static u32 refused_pipeline(void* u,const char* vs,const char* ps,const rsx_be_render_state* rs,const rsx_vertex_layout_plan* l,u32 stride,rsx_be_format f,u32 n){(void)u;(void)vs;(void)ps;(void)rs;(void)l;(void)stride;(void)f;(void)n;return 0;}
+@@ -268,4 +273,51 @@
+   T(cube_copies==1&&!memcmp(cube_faces,h,sizeof h)&&cube_w==32&&cube_fw==32&&s_bind_src[0]=='C'&&g.reads_cube==1,"a cube of six colour surfaces binds one cube copy of the faces in order");
+   m(M_TEX_UNIT+0x00,0x40000+0x1000);draw_triangle();T(cube_copies==1&&s_bind_src[0]=='G',"a cube with a face missing is a guest upload, not a 2D surface");
+   feedback_backend.color_snapshot_cube=NULL;m(M_TEX_UNIT+0x00,0x40000);draw_triangle();T(cube_copies==1&&s_bind_src[0]=='G',"without the backend call the cube is a guest upload");down();}
++ /* SET_WINDOW_OFFSET (0x02B8, x in the low half, y in the high half) moves the colour and
++  * zeta surfaces' addresses by y rows of their pitch and x texels, as the reference does
++  * (behaviour follows RPCS3): GT6 draws face k of its 258x258 reflection cube with y = k, so
++  * face k lands at the cube's face stride. */
++ {up();m(M_ZETA_OFFSET,0x100000);m(M_ZETA_PITCH,2048);m(0x02B8,(3u<<16)|2u);rsx_dsp_surface sf;rsx_dsp_get_surface(&g.rsx,&sf);
++  T(sf.color_offset[0]==0x40000u+3u*1024u+2u*4u,"the window offset moves colour A by y rows of its pitch and x texels");
++  T(sf.zeta_offset==0x100000u+3u*2048u+2u*4u,"the window offset moves the zeta by y rows of its pitch and x texels");
++  u32 tr[4];eng_current_target_set(tr);T(g.surfaces[tr[0]].offset==0x40000u+3u*1024u+2u*4u,"the target is bound at the moved address");
++  m(0x02B8,0);rsx_dsp_get_surface(&g.rsx,&sf);T(sf.color_offset[0]==0x40000u&&sf.zeta_offset==0x100000u,"no window offset, no move");down();}
++ /* Overlapping colour surfaces of one location, format and pitch are one memory: a surface
++  * bound or sampled first takes, by an ordered copy, what a newer overlapping surface drew
++  * this frame. GT6 draws faces 1-5 of a 258-wide cube into targets inside a 258x3174 target,
++  * then draws that whole target (its mip chain) and samples it as the cube: faces 1-5 were
++  * black. */
++ {up();n_ovl=0;feedback_backend.color_target_copy=ovl_copy_fn;m(M_TEX_UNIT+0x0C,0);
++  draw_triangle();const u32 big=slot_handle();
++  m(M_COLOR_A_OFFSET,0x40000+64*1024);m(M_SURFACE_CLIP_V,64u<<16);const u32 small=slot_handle();
++  T(n_ovl==1&&ovl[0].dst==small&&ovl[0].src==big&&ovl[0].sx==0&&ovl[0].sy==64&&ovl[0].dx==0&&ovl[0].dy==0&&ovl[0].w==256&&ovl[0].h==64,"a surface inside a newer one takes the rows that one drew there");
++  m(M_SCISSOR_H,(16u<<16)|8u);m(M_SCISSOR_V,(10u<<16)|4u);draw_triangle();m(M_SCISSOR_H,0);m(M_SCISSOR_V,0);
++  m(M_COLOR_A_OFFSET,0x40000);m(M_SURFACE_CLIP_V,256u<<16);n_ovl=0;const u32 again=slot_handle();
++  T(again==big&&n_ovl==1&&ovl[0].dst==big&&ovl[0].src==small&&ovl[0].sx==8&&ovl[0].sy==4&&ovl[0].dx==8&&ovl[0].dy==68&&ovl[0].w==16&&ovl[0].h==10,"the containing surface takes exactly what the inner one drew, at its place");
++  n_ovl=0;slot_handle();T(n_ovl==0,"bound again with no new draw, nothing is copied");
++  draw_triangle();T(stub.n_draw==3&&n_ovl==0,"the containing surface's own draw copies nothing");
++  /* Sampled rather than bound: a texture at the containing surface takes the inner draw too. */
++  m(M_COLOR_A_OFFSET,0x40000+64*1024);m(M_SURFACE_CLIP_V,64u<<16);m(M_SCISSOR_H,(4u<<16)|0u);m(M_SCISSOR_V,(2u<<16)|0u);draw_triangle();m(M_SCISSOR_H,0);m(M_SCISSOR_V,0);
++  m(M_COLOR_A_OFFSET,0x90000);n_ovl=0;bind_texture_unit(RSX_LOCATION_LOCAL,0x40000);m(M_TEX_UNIT+0x18,(256u<<16)|256u);m(0x1840,1024);draw_triangle();
++  T(n_ovl>=1&&ovl[n_ovl-1].dst==big&&ovl[n_ovl-1].dy==64&&ovl[n_ovl-1].w==4&&ovl[n_ovl-1].h==2&&g.overlap_copies>=3,"a surface sampled after an inner draw takes it first, and the copies are counted");
++  down();}
++ {up();n_ovl=0;feedback_backend.color_target_copy=ovl_copy_fn;m(M_TEX_UNIT+0x0C,0);draw_triangle();
++  m(M_COLOR_A_OFFSET,0x40000+64*1024);m(M_COLOR_A_PITCH,512);m(M_SURFACE_CLIP_V,64u<<16);slot_handle();draw_triangle();
++  T(n_ovl==0,"at another pitch the memory is laid out differently: nothing is copied");
++  m(M_COLOR_A_PITCH,1024);m(M_COLOR_A_OFFSET,0x40000+300*1024);slot_handle();T(n_ovl==0,"a surface past the other's rows takes nothing");
++  m(M_SURFACE_FORMAT,0x14B);m(M_COLOR_A_OFFSET,0x40000+64*1024);slot_handle();T(n_ovl==0,"another format takes nothing");
++  feedback_backend.color_target_copy=NULL;m(M_SURFACE_FORMAT,0x148);slot_handle();T(n_ovl==0&&g.overlap_copies==0,"without the backend call nothing is copied, as before");down();}
++ /* GT6's showroom cube as the pass dump shows it: the 258x3174 target at the base (pitch
++  * 1280) draws face 0 with clip 258x529; face k is a target at base + k*0xA5000 with window
++  * offset y = k and clip 258x(529+k), scissor 1,1 256x256; then the whole 258x3174 target is
++  * drawn again. Each face k must reach it at row k*529 + 1. */
++ {up();n_ovl=0;feedback_backend.color_target_copy=ovl_copy_fn;m(M_TEX_UNIT+0x0C,0);const u32 B=0x03DC0000u;
++  m(M_COLOR_A_PITCH,1280);m(M_SURFACE_CLIP_H,258u<<16);m(M_SURFACE_CLIP_V,3174u<<16);m(M_COLOR_A_OFFSET,B);draw_triangle();g.frames++;
++  m(M_SURFACE_CLIP_V,529u<<16);m(M_SCISSOR_H,(256u<<16)|1u);m(M_SCISSOR_V,(256u<<16)|1u);draw_triangle();const u32 tall=slot_handle();
++  for(u32 k=1;k<6;k++){m(M_COLOR_A_OFFSET,B+k*0xA5000u);m(0x02B8,k<<16);m(M_SURFACE_CLIP_V,(529u+k)<<16);draw_triangle();}
++  m(0x02B8,0);m(M_SCISSOR_H,0);m(M_SCISSOR_V,0);m(M_COLOR_A_OFFSET,B);m(M_SURFACE_CLIP_V,3174u<<16);n_ovl=0;
++  T(slot_handle()==tall,"the whole target is the one face 0 was drawn into");
++  int ok=n_ovl==5;for(u32 k=1;k<6&&k<=n_ovl;k++)ok&=ovl[k-1].dst==tall&&ovl[k-1].dx==1&&ovl[k-1].dy==k*529u+1u&&ovl[k-1].w==256&&ovl[k-1].h==256&&ovl[k-1].sx==1&&ovl[k-1].sy==1;
++  if(!ok)fprintf(stderr,"n_ovl %u first dst %u dx %u dy %u w %u h %u\n",n_ovl,ovl[0].dst,ovl[0].dx,ovl[0].dy,ovl[0].w,ovl[0].h);
++  T(ok,"faces 1-5 reach the whole target at k*529+1");down();}
+  free(vm_base);printf("engine feedback checks=%u failures=%u\n",checks,failures);return failures?1:0;}

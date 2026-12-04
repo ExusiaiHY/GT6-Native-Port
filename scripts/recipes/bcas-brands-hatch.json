@@ -1,0 +1,41 @@
+{
+  "_comment": "BCAS25018 v1.00 Brands Hatch First Drive live 3D race benchmark (flip-clocked, Traditional Chinese, warm shader cache). Enters player name via OSK, confirms, dismisses Brands Hatch tutorials, and drives Renault Clio R.S. '11 live down the track.",
+  "clone_from": "play-seed",
+  "pad_clock": "flips",
+  "presses": [
+    "900:cross"
+  ],
+  "holds": [
+    "1660+6:cross",
+    "1760+6:cross",
+    "1880+6:cross",
+    "2050+6:cross",
+    "2160+6:down",
+    "2220+6:cross",
+    "2340+6:down",
+    "2400+6:cross",
+    "2540+6:cross",
+    "2700+6:cross",
+    "2800+6:cross",
+    "2900+6:cross",
+    "3000+6:cross",
+    "3100+6:cross",
+    "3240+6:cross",
+    "3340+200:cross@220",
+    "3560+200:cross@220",
+    "3780+200:cross@220",
+    "4000+200:cross@220"
+  ],
+  "sticks": [],
+  "windows": {
+    "race_baseline": [
+      2750,
+      3400
+    ],
+    "race_drive": [
+      3400,
+      4000
+    ]
+  },
+  "stop_after_presents": 4000
+}

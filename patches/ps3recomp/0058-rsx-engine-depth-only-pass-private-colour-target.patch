@@ -1,0 +1,132 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] RSX engine: a depth-only pass (colour target NONE) gets a
+ private colour target instead of the one its stale registers name
+
+Upstream: not yet submitted; written to be upstreamed (generic)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0057)
+
+What: SET_SURFACE_COLOR_TARGET NONE means a pass writes no colour; its
+colour offset and pitch registers then hold whatever was last set and name
+no target. The engine bound colour target A from them anyway, and a target
+of another size or pitch at that address replaced the real one there.
+Gran Turismo 6's shadow pass in the first drive is depth-only with colour
+offset 0, pitch 64, at 1024x1024, while display buffer 0 is at offset 0
+(1440x1080, pitch 6144): every frame the display buffer was released and
+remade at 1024x1024, and its flip was refused ("not the picture the video
+out would scan, so the last image stays"). A NONE target set now binds a
+private colour target keyed by the zeta in a location no guest address
+uses, so no texture, transfer, flip or store to guest memory can match it.
+NONE is also the register's reset value, which test harnesses and titles
+that never set the selector draw through as A, so it counts as "no
+colour" only after the title has selected a target itself.
+Reference: the RSX's SET_SURFACE_COLOR_TARGET (NONE: no colour surface is
+written); no emulator code.
+Tests: libs/video/tests/test_color_feedback_engine.c: after a target was
+selected, a NONE set with other colour registers binds a private target and
+the target at that address keeps its handle (both failed before); the reset
+value still draws through A. tools/test_color_feedback_engine.py (new) runs
+that file, so the patch suite now covers 0045, 0057 and this patch.
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index e0b3c520..01519372 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -202,6 +202,7 @@ static struct {
+     u32 frame_draws, frame_clears;            /* issued since the last present */
+     u32 last_frame_draws, last_frame_clears;  /* ... in the frame presented last */
+     u32 last_present_surface;
++    int color_target_set;   /* the title has selected a colour target itself */
+     u32 last_rect_w, last_rect_h;   /* the last present_rect's size (0: none) */
+     u32 last_flip_buffer;
+     u64 write_serial;       /* orders colour and depth writes to one address */
+@@ -651,6 +652,11 @@ static u32 eng_oldest_slot(const char* what, const u32* last_use, size_t stride,
+  * sample resolution, so the same memory declared without antialiasing is a
+  * different layout, and drawing it into the larger target would squeeze the
+  * frame into its left part. */
++/* The location of the private colour targets of depth-only passes
++ * (eng_current_target_set): not RSX_LOCATION_LOCAL or _MAIN, so no texture,
++ * transfer, flip or guest-memory store ever matches one. */
++#define ENG_LOCATION_NO_COLOUR 0x4E4Fu
++
+ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
+                           rsx_be_format want_fmt, u32 pitch, u32 aa_grid)
+ {
+@@ -735,6 +741,26 @@ static u32 eng_current_target_set(u32 slots[RSX_BE_MAX_COLOR_TARGETS])
+     const u32 sel = (sf.color_target == CELL_GCM_SURFACE_TARGET_1) ? 1u : 0u;
+     const rsx_be_format fmt = eng_surface_format(sf.color_format);
+     const u32 aa_grid = sf.aa_sx | (sf.aa_sy << 8);
++    /* SET_SURFACE_COLOR_TARGET NONE: a depth-only pass writes no colour, and
++     * whatever its colour registers still hold names no target. The host
++     * pass still needs a colour attachment, so it gets a private one, keyed
++     * by the zeta in a location no guest address uses: binding the stale
++     * registers instead replaced the real target at that address. Gran
++     * Turismo 6's shadow pass leaves colour offset 0, pitch 64, at 1024x1024
++     * while display buffer 0 is at offset 0, so every frame the display
++     * buffer was released and remade, and its flip was refused.
++     * NONE is also the register's reset value, which a harness or a title
++     * that never sets the selector leaves in place and draws through as A;
++     * so it means "no colour" only once the title has selected a target
++     * itself (g.color_target_set). */
++    if (sf.color_target != CELL_GCM_SURFACE_TARGET_NONE) g.color_target_set = 1;
++    if (sf.color_target == CELL_GCM_SURFACE_TARGET_NONE && g.color_target_set) {
++        const u32 none = eng_surface_get(ENG_LOCATION_NO_COLOUR, sf.zeta_offset, sf.clip_w,
++                                         sf.clip_h, fmt, 0u, aa_grid);
++        if (none == ENG_INVALID) return 0;
++        slots[0] = none;
++        return 1;
++    }
+     const u32 first = eng_surface_get(sf.color_location[sel], sf.color_offset[sel],
+                                       sf.clip_w, sf.clip_h, fmt, sf.color_pitch[sel], aa_grid);
+     if (first == ENG_INVALID) return 0;
+diff --git a/libs/video/tests/test_color_feedback_engine.c b/libs/video/tests/test_color_feedback_engine.c
+index 758a62ce..a5870540 100644
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -48,4 +48,13 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+   * target first made as RGBA8 at pitch 8192 (1024 FP16 pixels a row), then samples 576x324
+   * of it; a row wider than the pitch still rejects. */
+  {rsx_dsp_surface sf={.color_format=11,.raster_type=1,.aa_sx=1,.aa_sy=1};eng_surface s={.w=2048,.h=2176,.fmt=RSX_BE_FMT_R16G16B16A16F,.pitch=8192};rsx_dsp_texture t={.format=0xFA,.dimension=2,.width=576,.height=324,.mipmaps=1,.pitch=8192,.depth=1};T(eng_color_feedback_subrect(&s,&t,&sf),"FP16 rectangle within the pitch of a wider tracked target is read");t.width=1100;T(!eng_color_feedback_subrect(&s,&t,&sf),"FP16 rectangle wider than the pitch holds is rejected");}
++ /* SET_SURFACE_COLOR_TARGET NONE (a depth-only pass) writes no colour: its colour
++  * registers must not replace the target at that address. GT6's shadow pass leaves colour
++  * offset 0, pitch 64, 1024x1024 there while display buffer 0 is at offset 0. NONE is
++  * also the reset value, so it counts only after the title has selected a target. */
++ {up();u32 tr[4];T(eng_current_target_set(tr)==1&&g.surfaces[tr[0]].location==RSX_LOCATION_LOCAL,"the reset value NONE still draws through A");m(M_COLOR_TARGET,CELL_GCM_SURFACE_TARGET_0);u32 t0[4];T(eng_current_target_set(t0)==1,"colour target A resolves");const u32 disp=t0[0],h0=g.surfaces[disp].handle;
++  m(M_COLOR_TARGET,CELL_GCM_SURFACE_TARGET_NONE);m(M_COLOR_A_PITCH,64);m(M_SURFACE_CLIP_H,128<<16);u32 t1[4];
++  T(eng_current_target_set(t1)==1&&t1[0]!=disp&&g.surfaces[t1[0]].location!=RSX_LOCATION_LOCAL&&g.surfaces[t1[0]].location!=RSX_LOCATION_MAIN,"a NONE target set binds a private colour target, not the guest address");
++  m(M_COLOR_TARGET,CELL_GCM_SURFACE_TARGET_0);m(M_COLOR_A_PITCH,1024);m(M_SURFACE_CLIP_H,256<<16);u32 t2[4];
++  T(eng_current_target_set(t2)==1&&t2[0]==disp&&g.surfaces[disp].handle==h0,"the target at that address survives a depth-only pass");down();}
+  free(vm_base);printf("engine feedback checks=%u failures=%u\n",checks,failures);return failures?1:0;}
+diff --git a/tools/test_color_feedback_engine.py b/tools/test_color_feedback_engine.py
+new file mode 100644
+index 00000000..528d1034
+--- /dev/null
++++ b/tools/test_color_feedback_engine.py
+@@ -0,0 +1,28 @@
++#!/usr/bin/env python3
++"""The draw engine's colour-feedback and target-set checks
++(libs/video/tests/test_color_feedback_engine.c, which compiles rsx_draw_engine.c in through
++test_rsx_draw_engine.c): own-target copies, top-left rectangle reads (0045, 0057) and
++depth-only passes (0058)."""
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++
++
++def main():
++    if os.name == "nt":
++        print("SKIP: neutral C fixture requires the POSIX toolchain; run on macOS/Linux")
++        return
++    root = Path(__file__).resolve().parents[1]
++    sources = ["tests/test_color_feedback_engine.c", "rsx_dispatch.c", "rsx_vertex_compact.c",
++               "rsx_texture_layout.c", "rsx_vp_decompiler.c", "rsx_fp_decompiler.c"]
++    with tempfile.TemporaryDirectory(prefix="rsx-feedback-") as directory:
++        binary = Path(directory) / "test_color_feedback_engine"
++        subprocess.run([os.environ.get("CC", "cc"), "-std=gnu17", "-w", "-Iinclude",
++                        "-Ilibs/video", "-Ilibs/video/tests", "-o", str(binary),
++                        *["libs/video/" + s for s in sources]], cwd=root, check=True)
++        subprocess.run([str(binary)], cwd=root, check=True)
++
++
++if __name__ == "__main__":
++    main()

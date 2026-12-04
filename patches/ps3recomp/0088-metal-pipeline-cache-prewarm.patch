@@ -1,0 +1,1298 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] metal: a persistent pipeline record, prewarmed on background
+ threads at boot (PS3RECOMP_PIPELINE_CACHE)
+
+Upstream: not yet submitted; written to be upstreamed (generic, no title names
+in the code paths)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0087)
+
+What:
+- libs/video/rsx_pipeline_cache.{h,c}: backend-neutral. A pipeline is two
+  programs' HLSL plus an opaque block of the backend's pipeline state; its key
+  is FNV-1a 64 over all three (lengths included). One file per pipeline,
+  <dir>/<key>.pipe, header magic/format/stamp/key/lengths/checksum; a file
+  from another stamp (PS3RECOMP_CACHE_STAMP, the translator build), a corrupt
+  or short one, or one whose key does not match its payload is rejected.
+  Records are queued oldest first and built by worker threads; a caller asking
+  for a key waits while a worker builds it, claims it (builds it itself) while
+  it is only queued, and is told "miss" when it was never recorded. Nothing is
+  dropped or deferred.
+- rsx_metal_backend.m: eng_pipeline_create's pipeline-state part moves into
+  eng_build_pso, fed by EngPsoState (every input besides the HLSL, including
+  PS3RECOMP_METAL_MRT_MASK, PS3RECOMP_MSL_FAST/INVARIANT and the depth format).
+  The engine's function table takes a lock so prewarm workers share it. With
+  PS3RECOMP_PIPELINE_CACHE=<dir> every pipeline the walker builds is recorded,
+  and at backend start the records are built on
+  PS3RECOMP_PIPELINE_PREWARM_THREADS (3) threads; "[pipeline-cache]" lines
+  give the count, the read time, the prewarm time, and every 500 lookups how
+  many were prewarmed, waited for, claimed or not recorded. The perf ledger's
+  pipeline count and events still count only builds on the walker.
+- The idea (record a title's pipelines, build them before play) follows the
+  Bloodborne PC port's pipeline cache; no code is taken from it.
+- tools/test_pipeline_cache.py + libs/video/tests/test_pipeline_cache.c; the
+  runners and the CMake test that compile rsx_metal_backend.m link the new
+  rsx_pipeline_cache.c.
+
+---
+diff --git a/libs/video/rsx_metal_backend.m b/libs/video/rsx_metal_backend.m
+--- a/libs/video/rsx_metal_backend.m
++++ b/libs/video/rsx_metal_backend.m
+@@ -72,6 +72,7 @@
+ #include "rsx_vp_decompiler.h"
+ #include "rsx_fp_decompiler.h"
+ #include "rsx_shader_msl.h"
++#include "rsx_pipeline_cache.h"   /* PS3RECOMP_PIPELINE_CACHE: record + boot prewarm */
+ #include "rsx_texture_layout.h"
+ #include "../../include/ps3emu/ps3_ftrace.h"   /* PS3_FTRACE: encode / GPU wait / readback spans */
+ #include "../../include/ps3emu/ps3_perf.h"     /* PS3RECOMP_FRAME_TIMES, PS3RECOMP_PERF */
+@@ -3434,13 +3435,27 @@
+  * (HLSL -> SPIR-V -> MSL), Metal library compile and pipeline state. */
+ static uint64_t s_perf_translate_ns, s_perf_library_ns;
+ 
+-static id<MTLFunction> eng_function(const char* hlsl, int stage,
+-                                    const char* what)
++/* The function table is shared by the walker and the prewarm workers
++ * (PS3RECOMP_PIPELINE_CACHE): lookups and inserts hold s_eng_func_lock, the
++ * translation and compile run outside it with the caller's own buffers, so two
++ * threads may compile one program at once and the second insert is dropped. */
++static pthread_mutex_t s_eng_func_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static id<MTLFunction> eng_function_with(const char* hlsl, int stage, const char* what,
++                                         char* msl, u32 msl_size, char* log, u32 log_size,
++                                         int walker)
+ {
+     const u64 hash = fnv1a64(hlsl, (u32)strlen(hlsl), 1469598103934665603ull);
++    pthread_mutex_lock(&s_eng_func_lock);
+     for (u32 i = 0; i < s_eng_func_count; i++)
+-        if (s_eng_func[i].hash == hash) return s_eng_func[i].fn;
+-    if (s_eng_func_count >= ENG_MAX_FUNCS) {
++        if (s_eng_func[i].hash == hash) {
++            id<MTLFunction> f = s_eng_func[i].fn;
++            pthread_mutex_unlock(&s_eng_func_lock);
++            return f;
++        }
++    const int full = s_eng_func_count >= ENG_MAX_FUNCS;
++    pthread_mutex_unlock(&s_eng_func_lock);
++    if (full) {
+         static u32 logs = 0;
+         if (!logs++)
+             fprintf(stderr, "[rsx engine/metal] function table full (%u): new programs fail\n",
+@@ -3451,50 +3466,92 @@
+     id<MTLFunction> fn = nil;
+     char name[64];
+     snprintf(name, sizeof name, "%s_%016llx.hlsl", what, (unsigned long long)hash);
+-    dump_shader(name, hlsl);
+-    const uint64_t pf0 = ps3_perf_ledger_on() ? ps3_perf_now() : 0;
+-    if (rsx_hlsl_to_msl(hlsl, stage, s_msl, sizeof s_msl, s_log, sizeof s_log) != 0) {
++    if (walker) dump_shader(name, hlsl);
++    const uint64_t pf0 = (walker && ps3_perf_ledger_on()) ? ps3_perf_now() : 0;
++    if (rsx_hlsl_to_msl(hlsl, stage, msl, msl_size, log, log_size) != 0) {
+         fprintf(stderr, "[rsx engine/metal] %s %016llx: %s\n", what,
+-                (unsigned long long)hash, s_log);
++                (unsigned long long)hash, log);
+         if (pf0) s_perf_translate_ns += ps3_perf_now() - pf0;
+     } else {
+         const uint64_t pf1 = pf0 ? ps3_perf_now() : 0;
+         if (pf0) s_perf_translate_ns += pf1 - pf0;
+         snprintf(name, sizeof name, "%s_%016llx.msl", what, (unsigned long long)hash);
+-        dump_shader(name, s_msl);
++        if (walker) dump_shader(name, msl);
+         snprintf(name, sizeof name, "%s %016llx", what, (unsigned long long)hash);
+-        fn = compile_guest_function(s_msl, name);
++        fn = compile_guest_function(msl, name);
+         if (pf0) s_perf_library_ns += ps3_perf_now() - pf1;
+     }
+-    s_eng_func[s_eng_func_count].hash = hash;
+-    s_eng_func[s_eng_func_count].fn   = fn;
+-    s_eng_func_count++;
++    pthread_mutex_lock(&s_eng_func_lock);
++    int have = 0;
++    for (u32 i = 0; i < s_eng_func_count; i++)
++        if (s_eng_func[i].hash == hash) { have = 1; break; }
++    if (!have && s_eng_func_count < ENG_MAX_FUNCS) {
++        s_eng_func[s_eng_func_count].hash = hash;
++        s_eng_func[s_eng_func_count].fn   = fn;
++        s_eng_func_count++;
++    }
++    pthread_mutex_unlock(&s_eng_func_lock);
+     return fn;
+ }
+ 
+-static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hlsl,
+-                               const rsx_be_render_state* rs,
+-                               const rsx_vertex_layout_plan* layout,
+-                               u32 vertex_stride, rsx_be_format rt_fmt,
+-                               u32 rt_count)
++/* PS3RECOMP_METAL_MRT_MASK: 1 (default) the hardware rule in eng_build_pso;
++ * 0 target A's state everywhere, the old behaviour, to bisect a title that
++ * depended on it; 2 only a target the guest masks off entirely is off, with
++ * per-target blend. */
++static int eng_mrt_mode(void)
+ {
+-    (void)user;
+-    if (!s_dev || !s_guest_shaders || !vertex_stride) return 0;
+-    if (!rt_count) rt_count = 1;
+-    if (rt_count > RSX_BE_MAX_COLOR_TARGETS) rt_count = RSX_BE_MAX_COLOR_TARGETS;
+-    if (s_eng_pipe_count >= ENG_MAX_PIPES) {
+-        static u32 logs = 0;
+-        if (!logs++)
+-            fprintf(stderr, "[rsx engine/metal] pipeline table full (%u): new pipelines fail\n",
+-                    (u32)ENG_MAX_PIPES);
+-        return 0;
+-    }
+-    s_perf_translate_ns = s_perf_library_ns = 0;
+-    id<MTLFunction> vs = eng_function(vs_hlsl, RSX_SHADER_STAGE_VERTEX, "vp");
+-    if (!vs) return 0;
+-    id<MTLFunction> fs = eng_function(ps_hlsl, RSX_SHADER_STAGE_FRAGMENT, "fp");
+-    if (!fs) return 0;
++    static int mrt_mode = -1;
++    if (mrt_mode < 0) { const char* e = getenv("PS3RECOMP_METAL_MRT_MASK"); mrt_mode = e ? atoi(e) : 1; }
++    return mrt_mode;
++}
+ 
++/* Everything eng_build_pso reads besides the two programs' HLSL: the
++ * persistent pipeline record's state bytes, so its key covers every part
++ * (PS3RECOMP_PIPELINE_CACHE). The MSL switches change the translated text,
++ * the MRT switch the attachments. A new input to the build goes here, and
++ * kEngPsoStateVersion goes up. */
++enum { kEngPsoStateVersion = 1 };
++typedef struct {
++    u32 version;
++    u32 layout_count, vertex_stride, rt_fmt, rt_count, mrt_mode;
++    u32 color_mask, color_mask_mrt, blend_mrt, blend_enable;
++    u32 sf_rgb, df_rgb, sf_a, df_a, eq_rgb, eq_a;
++    u32 msl_fast, msl_invariant;
++    u32 depth_format;
++} EngPsoState;
++
++static void eng_pso_state(EngPsoState* s, const rsx_be_render_state* rs, u32 layout_count,
++                          u32 vertex_stride, rsx_be_format rt_fmt, u32 rt_count)
++{
++    memset(s, 0, sizeof *s);
++    s->version = kEngPsoStateVersion;
++    s->layout_count = layout_count; s->vertex_stride = vertex_stride;
++    s->rt_fmt = (u32)rt_fmt; s->rt_count = rt_count; s->mrt_mode = (u32)eng_mrt_mode();
++    s->color_mask = rs->color_mask; s->color_mask_mrt = rs->color_mask_mrt;
++    s->blend_mrt = rs->blend_mrt; s->blend_enable = rs->blend_enable;
++    s->sf_rgb = rs->sf_rgb; s->df_rgb = rs->df_rgb; s->sf_a = rs->sf_a; s->df_a = rs->df_a;
++    s->eq_rgb = rs->eq_rgb; s->eq_a = rs->eq_a;
++    const char* f = getenv("PS3RECOMP_MSL_FAST");
++    const char* inv = getenv("PS3RECOMP_MSL_INVARIANT");
++    s->msl_fast = f ? 1u : 0u;
++    s->msl_invariant = inv ? (u32)(1 + atoi(inv)) : 0u;
++    s->depth_format = (u32)MTL_DEPTH_FORMAT;
++}
++
++/* The pipeline state object for two programs and a state block: the walker's
++ * build (walker=1: the shared buffers, perf counters, shader dumps) and a
++ * prewarm worker's (walker=0: its own buffers). */
++static id<MTLRenderPipelineState> eng_build_pso(const char* vs_hlsl, const char* ps_hlsl,
++                                                const EngPsoState* s, int walker,
++                                                char* msl, u32 msl_size, char* log, u32 log_size)
++{
++    id<MTLFunction> vs = eng_function_with(vs_hlsl, RSX_SHADER_STAGE_VERTEX, "vp",
++                                           msl, msl_size, log, log_size, walker);
++    if (!vs) return nil;
++    id<MTLFunction> fs = eng_function_with(ps_hlsl, RSX_SHADER_STAGE_FRAGMENT, "fp",
++                                           msl, msl_size, log, log_size, walker);
++    if (!fs) return nil;
++
+     /* Attribute index is the layout SLOT, not the guest's ATTRn number.
+      * glslang numbers an HLSL input struct's members in DECLARATION order --
+      * a compact VSInput declaring ATTR0 and ATTR3 puts a3 at location 1 --
+@@ -3502,12 +3559,12 @@
+      * agree for the all-sixteen layout, where slot is the attribute number,
+      * which is why the vtable path above can index by either. */
+     MTLVertexDescriptor* vd = [MTLVertexDescriptor vertexDescriptor];
+-    for (u32 slot = 0; slot < layout->count; slot++) {
++    for (u32 slot = 0; slot < s->layout_count; slot++) {
+         vd.attributes[slot].format      = MTLVertexFormatFloat4;
+         vd.attributes[slot].offset      = (NSUInteger)(slot * 16u);
+         vd.attributes[slot].bufferIndex = MTL_VB_INDEX;
+     }
+-    vd.layouts[MTL_VB_INDEX].stride = vertex_stride;
++    vd.layouts[MTL_VB_INDEX].stride = s->vertex_stride;
+ 
+     MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+     pd.vertexFunction   = vs;
+@@ -3518,10 +3575,10 @@
+     /* nv40 COLOR_MASK byte layout: B=[0:7] G=[8:15] R=[16:23] A=[24:31], any
+      * nonzero byte turning that channel on. */
+     MTLColorWriteMask wm = MTLColorWriteMaskNone;
+-    if ((rs->color_mask >>  0) & 0xFF) wm |= MTLColorWriteMaskBlue;
+-    if ((rs->color_mask >>  8) & 0xFF) wm |= MTLColorWriteMaskGreen;
+-    if ((rs->color_mask >> 16) & 0xFF) wm |= MTLColorWriteMaskRed;
+-    if ((rs->color_mask >> 24) & 0xFF) wm |= MTLColorWriteMaskAlpha;
++    if ((s->color_mask >>  0) & 0xFF) wm |= MTLColorWriteMaskBlue;
++    if ((s->color_mask >>  8) & 0xFF) wm |= MTLColorWriteMaskGreen;
++    if ((s->color_mask >> 16) & 0xFF) wm |= MTLColorWriteMaskRed;
++    if ((s->color_mask >> 24) & 0xFF) wm |= MTLColorWriteMaskAlpha;
+     /* Target A takes COLOR_MASK and BLEND_ENABLE; targets B..D their own
+      * nibble of COLOR_MASK_MRT (A,R,G,B at bits 0..3) and bit of
+      * BLEND_ENABLE_MRT (RPCS3 color_mask_*(index), blend_enabled_surface_*).
+@@ -3532,19 +3589,14 @@
+      * stale. The count is rt_count, the set the engine resolved, and the
+      * fragment function's own output count is whatever its program exports;
+      * Metal accepts either side being the larger one. */
+-    for (u32 r = 0; r < rt_count; r++) {
++    for (u32 r = 0; r < s->rt_count; r++) {
+         MTLRenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[r];
+-        ca.pixelFormat = eng_pixel_format(rt_fmt);
++        ca.pixelFormat = eng_pixel_format((rsx_be_format)s->rt_fmt);
+         MTLColorWriteMask twm = wm;
+-        int tblend = rs->blend_enable != 0;
+-        /* PS3RECOMP_METAL_MRT_MASK: 1 (default) the hardware rule above;
+-         * 0 target A's state everywhere, the old behaviour, to bisect a title
+-         * that depended on it; 2 only a target the guest masks off entirely
+-         * is off, with per-target blend. */
+-        static int mrt_mode = -1;
+-        if (mrt_mode < 0) { const char* e = getenv("PS3RECOMP_METAL_MRT_MASK"); mrt_mode = e ? atoi(e) : 1; }
++        int tblend = s->blend_enable != 0;
++        const int mrt_mode = (int)s->mrt_mode;
+         if (r > 0 && mrt_mode != 0) {
+-            const u32 nib = (rs->color_mask_mrt >> (r * 4)) & 0xFu;
++            const u32 nib = (s->color_mask_mrt >> (r * 4)) & 0xFu;
+             if (mrt_mode == 1 || nib == 0) {
+                 twm = MTLColorWriteMaskNone;
+                 if (nib & 1u) twm |= MTLColorWriteMaskAlpha;
+@@ -3552,30 +3604,146 @@
+                 if (nib & 4u) twm |= MTLColorWriteMaskGreen;
+                 if (nib & 8u) twm |= MTLColorWriteMaskBlue;
+             }
+-            tblend = (rs->blend_mrt >> r) & 1u;
++            tblend = (s->blend_mrt >> r) & 1u;
+         }
+         ca.writeMask   = twm;
+         if (tblend) {
+             ca.blendingEnabled             = YES;
+-            ca.sourceRGBBlendFactor        = blend_factor_to_metal(rs->sf_rgb);
+-            ca.destinationRGBBlendFactor   = blend_factor_to_metal(rs->df_rgb);
+-            ca.sourceAlphaBlendFactor      = blend_factor_to_metal(rs->sf_a);
+-            ca.destinationAlphaBlendFactor = blend_factor_to_metal(rs->df_a);
+-            ca.rgbBlendOperation           = blend_equation_to_metal(rs->eq_rgb);
+-            ca.alphaBlendOperation         = blend_equation_to_metal(rs->eq_a);
++            ca.sourceRGBBlendFactor        = blend_factor_to_metal(s->sf_rgb);
++            ca.destinationRGBBlendFactor   = blend_factor_to_metal(s->df_rgb);
++            ca.sourceAlphaBlendFactor      = blend_factor_to_metal(s->sf_a);
++            ca.destinationAlphaBlendFactor = blend_factor_to_metal(s->df_a);
++            ca.rgbBlendOperation           = blend_equation_to_metal(s->eq_rgb);
++            ca.alphaBlendOperation         = blend_equation_to_metal(s->eq_a);
+         }
+     }
+ 
+     NSError* err = nil;
+-    const uint64_t pf_p0 = ps3_perf_ledger_on() ? ps3_perf_now() : 0;
++    const uint64_t pf_p0 = (walker && ps3_perf_ledger_on()) ? ps3_perf_now() : 0;
+     id<MTLRenderPipelineState> pso =
+         [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+     if (pf_p0) ps3_perf_pipeline(s_perf_translate_ns, s_perf_library_ns, ps3_perf_now() - pf_p0);
+-    if (!pso) {
++    if (!pso)
+         fprintf(stderr, "[rsx engine/metal] pipeline state failed: %s\n",
+                 [[err localizedDescription] UTF8String]);
++    return pso;
++}
++
++/* ---- PS3RECOMP_PIPELINE_CACHE=<dir>: the persistent pipeline record ------
++ * Every pipeline the walker builds is recorded there (its two programs' HLSL
++ * and EngPsoState), and at backend start the records are built again on
++ * PS3RECOMP_PIPELINE_PREWARM_THREADS (3) background threads, oldest first, so
++ * a warm run's draws find them built. A draw never goes without: one whose
++ * pipeline a worker is building waits for it, one only queued is built by the
++ * walker there and then, one never recorded is built as before. Records carry
++ * PS3RECOMP_CACHE_STAMP (the translator build); another stamp's are ignored.
++ * The idea of recording a title's pipelines and building them before play
++ * follows the Bloodborne PC port's pipeline cache. */
++static rsx_pcache* s_pcache;
++static atomic_uint s_pcache_takes;
++
++static void* eng_prewarm_build(void* user, const rsx_pcache_desc* d)
++{
++    (void)user;
++    static __thread int named;
++    if (!named) { pthread_setname_np("pipeline prewarm"); named = 1; }
++    if (d->state_len != sizeof(EngPsoState)) return NULL;
++    EngPsoState st;
++    memcpy(&st, d->state, sizeof st);
++    if (st.version != kEngPsoStateVersion) return NULL;
++    char* vs = malloc((size_t)d->vs_len + 1);
++    char* ps = malloc((size_t)d->ps_len + 1);
++    char* msl = malloc(sizeof s_msl);
++    char* log = malloc(sizeof s_log);
++    void* out = NULL;
++    if (vs && ps && msl && log) {
++        memcpy(vs, d->vs, d->vs_len); vs[d->vs_len] = 0;
++        memcpy(ps, d->ps, d->ps_len); ps[d->ps_len] = 0;
++        @autoreleasepool {
++            id<MTLRenderPipelineState> pso =
++                eng_build_pso(vs, ps, &st, 0, msl, (u32)sizeof s_msl, log, (u32)sizeof s_log);
++            if (pso) out = (__bridge_retained void*)pso;
++        }
++    }
++    free(vs); free(ps); free(msl); free(log);
++    return out;
++}
++
++static void eng_prewarm_free(void* user, void* obj)
++{
++    (void)user;
++    if (obj) CFRelease(obj);
++}
++
++static void eng_pcache_init(void)
++{
++    const char* dir = getenv("PS3RECOMP_PIPELINE_CACHE");
++    if (!dir || !*dir || !s_guest_shaders || s_pcache) return;
++    const char* stamp = getenv("PS3RECOMP_CACHE_STAMP");
++    s_pcache = rsx_pcache_open(dir, stamp ? stamp : "", eng_prewarm_build, eng_prewarm_free, NULL);
++    if (!s_pcache) return;
++    const uint64_t t0 = ps3_perf_now();
++    const u32 n = rsx_pcache_load(s_pcache);
++    rsx_pcache_stats st; rsx_pcache_get_stats(s_pcache, &st);
++    const char* te = getenv("PS3RECOMP_PIPELINE_PREWARM_THREADS");
++    u32 threads = te ? (u32)atoi(te) : 3u;
++    if (threads < 1) threads = 1;
++    if (threads > 16) threads = 16;
++    fprintf(stderr, "[pipeline-cache] %s: %u recorded pipelines queued (%u rejected), "
++            "read in %.1f ms; prewarm on %u threads\n", dir, n, st.rejected,
++            (double)(ps3_perf_now() - t0) / 1e6, n ? threads : 0u);
++    if (!n) return;
++    rsx_pcache_start(s_pcache, threads);
++    rsx_pcache* c = s_pcache;
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++        rsx_pcache_wait_idle(c);
++        rsx_pcache_stats s2; rsx_pcache_get_stats(c, &s2);
++        fprintf(stderr, "[pipeline-cache] prewarm done: %u built, %u failed, %u claimed by "
++                "draws first, in %.0f ms\n", s2.built, s2.failed, s2.claimed,
++                (double)s2.prewarm_ns / 1e6);
++    });
++}
++
++static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hlsl,
++                               const rsx_be_render_state* rs,
++                               const rsx_vertex_layout_plan* layout,
++                               u32 vertex_stride, rsx_be_format rt_fmt,
++                               u32 rt_count)
++{
++    (void)user;
++    if (!s_dev || !s_guest_shaders || !vertex_stride) return 0;
++    if (!rt_count) rt_count = 1;
++    if (rt_count > RSX_BE_MAX_COLOR_TARGETS) rt_count = RSX_BE_MAX_COLOR_TARGETS;
++    if (s_eng_pipe_count >= ENG_MAX_PIPES) {
++        static u32 logs = 0;
++        if (!logs++)
++            fprintf(stderr, "[rsx engine/metal] pipeline table full (%u): new pipelines fail\n",
++                    (u32)ENG_MAX_PIPES);
+         return 0;
++    }
++    s_perf_translate_ns = s_perf_library_ns = 0;
++    EngPsoState pst;
++    eng_pso_state(&pst, rs, layout->count, vertex_stride, rt_fmt, rt_count);
++    id<MTLRenderPipelineState> pso = nil;
++    rsx_pcache_desc pdesc = { vs_hlsl, (uint32_t)strlen(vs_hlsl), ps_hlsl,
++                              (uint32_t)strlen(ps_hlsl), &pst, (uint32_t)sizeof pst };
++    if (s_pcache) {
++        int how = RSX_PCACHE_MISS;
++        void* obj = rsx_pcache_take(s_pcache, rsx_pcache_key(&pdesc), &how);
++        if (obj) pso = (__bridge_transfer id<MTLRenderPipelineState>)obj;
++        if ((atomic_fetch_add(&s_pcache_takes, 1) + 1) % 500u == 0) {
++            rsx_pcache_stats st; rsx_pcache_get_stats(s_pcache, &st);
++            fprintf(stderr, "[pipeline-cache] lookups %u: prewarmed %u, waited %u, claimed %u, "
++                    "not recorded %u; recorded this run %u\n", atomic_load(&s_pcache_takes),
++                    st.ready_hits, st.waited, st.claimed, st.misses, st.recorded);
++        }
+     }
++    if (!pso) {
++        pso = eng_build_pso(vs_hlsl, ps_hlsl, &pst, 1, s_msl, (u32)sizeof s_msl,
++                            s_log, (u32)sizeof s_log);
++        if (!pso) return 0;
++        if (s_pcache) rsx_pcache_record(s_pcache, &pdesc);
++    }
+ 
+     /* Depth and stencil are pipeline state in D3D12 and an encoder object in
+      * Metal, so the engine's render state splits here rather than upstream. */
+@@ -4941,6 +5109,7 @@
+          * tell a translation problem from a fetch or state one. */
+         const char* ff = getenv("PS3RECOMP_METAL_FIXED_FUNCTION");
+         s_guest_shaders = rsx_hlsl_to_msl_available() && !(ff && *ff && *ff != '0');
++        eng_pcache_init();
+ 
+         s_inflight = dispatch_semaphore_create(MTL_MAX_INFLIGHT);
+         if (!s_inflight) {
+diff --git a/libs/video/rsx_pipeline_cache.h b/libs/video/rsx_pipeline_cache.h
+new file mode 100644
+index 00000000..6d9b07d0
+--- /dev/null
++++ b/libs/video/rsx_pipeline_cache.h
+@@ -0,0 +1,89 @@
++/*
++ * rsx_pipeline_cache.h -- a persistent record of the pipelines a title has
++ * built, and a prewarm that builds them again on background threads at boot,
++ * before the first draw that needs one.
++ *
++ * Backend-neutral: a pipeline is described by its two programs' HLSL text and
++ * an opaque block of the backend's pipeline state (every field the backend
++ * folds into the pipeline object), and the backend supplies the build
++ * function. The record holds the build's whole input, so the cache key is a
++ * hash of exactly what the build reads; a file from another translator build
++ * (another stamp), a corrupt file or one whose key does not match its content
++ * is rejected, never used.
++ *
++ * Fidelity: nothing here skips or defers a draw. A draw whose pipeline a
++ * worker is building waits for it; one whose pipeline is only queued is
++ * claimed by the caller and built there and then; one never recorded is
++ * built as before and recorded for the next run.
++ *
++ * Copyright (c) 2026 Gran Turismo 6 for Mac contributors. MIT licence, as
++ * ps3recomp.
++ */
++#ifndef RSX_PIPELINE_CACHE_H
++#define RSX_PIPELINE_CACHE_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct rsx_pcache_desc {
++    const char* vs;    uint32_t vs_len;     /* vertex program HLSL */
++    const char* ps;    uint32_t ps_len;     /* fragment program HLSL */
++    const void* state; uint32_t state_len;  /* backend pipeline state bytes */
++} rsx_pcache_desc;
++
++/* FNV-1a 64 over every part, lengths included. */
++uint64_t rsx_pcache_key(const rsx_pcache_desc* d);
++
++/* Builds one pipeline; returns the backend's object or NULL on failure.
++ * Called on worker threads (prewarm) only. */
++typedef void* (*rsx_pcache_build_fn)(void* user, const rsx_pcache_desc* d);
++/* Releases an object the cache still holds at close. May be NULL. */
++typedef void (*rsx_pcache_free_fn)(void* user, void* obj);
++
++typedef struct rsx_pcache rsx_pcache;
++
++/* NULL when dir is NULL or empty (the cache off). stamp names the
++ * translator build (at most 63 bytes); records with another stamp are
++ * ignored. */
++rsx_pcache* rsx_pcache_open(const char* dir, const char* stamp,
++                            rsx_pcache_build_fn build, rsx_pcache_free_fn free_fn,
++                            void* user);
++/* Reads every record in dir (oldest first) into the prewarm queue. Returns
++ * how many were queued. */
++uint32_t rsx_pcache_load(rsx_pcache* c);
++/* Starts the workers (threads >= 1). */
++void rsx_pcache_start(rsx_pcache* c, uint32_t threads);
++
++enum {
++    RSX_PCACHE_MISS = 0,     /* never recorded: build it yourself */
++    RSX_PCACHE_READY = 1,    /* prewarmed; the object is returned */
++    RSX_PCACHE_WAITED = 2,   /* was building; waited for it; object returned */
++    RSX_PCACHE_CLAIMED = 3   /* queued, or its prewarm failed: build it yourself */
++};
++/* The prewarmed object for key, handed over to the caller (the cache keeps no
++ * reference), or NULL with *how saying why. Never returns NULL while a worker
++ * is still building key: it waits. */
++void* rsx_pcache_take(rsx_pcache* c, uint64_t key, int* how);
++
++/* Writes d's record if this key has none yet (temporary name, renamed).
++ * Returns 1 when written. */
++int rsx_pcache_record(rsx_pcache* c, const rsx_pcache_desc* d);
++
++typedef struct rsx_pcache_stats {
++    uint32_t loaded, rejected, built, failed, done;
++    uint32_t ready_hits, waited, claimed, misses, recorded;
++    uint64_t prewarm_ns;    /* first worker start to last worker done */
++} rsx_pcache_stats;
++void rsx_pcache_get_stats(rsx_pcache* c, rsx_pcache_stats* out);
++/* Blocks until every queued record is built, claimed or failed. */
++void rsx_pcache_wait_idle(rsx_pcache* c);
++/* Joins the workers and frees what was never taken. */
++void rsx_pcache_close(rsx_pcache* c);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/libs/video/rsx_pipeline_cache.c b/libs/video/rsx_pipeline_cache.c
+new file mode 100644
+index 00000000..d7445e60
+--- /dev/null
++++ b/libs/video/rsx_pipeline_cache.c
+@@ -0,0 +1,406 @@
++/*
++ * rsx_pipeline_cache.c -- see rsx_pipeline_cache.h.
++ *
++ * One file per pipeline, <dir>/<key>.pipe: a fixed header (magic, format,
++ * the translator build's stamp, the key, the three lengths and an FNV-1a
++ * checksum of the payload), then the vertex HLSL, the fragment HLSL and the
++ * state bytes. A file is used only when every header field matches, the
++ * checksum matches and the key recomputed from the payload is the header's.
++ *
++ * Copyright (c) 2026 Gran Turismo 6 for Mac contributors. MIT licence, as
++ * ps3recomp.
++ */
++#include "rsx_pipeline_cache.h"
++
++#include <dirent.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++#define PC_MAGIC   0x50495052u   /* "RPIP" */
++#define PC_FORMAT  1u
++#define PC_MAX_TEXT (4u << 20)
++
++typedef struct {
++    uint32_t magic, format;
++    char     stamp[64];
++    uint64_t key;
++    uint32_t vs_len, ps_len, state_len, pad;
++    uint64_t sum;
++} PcHeader;
++
++enum { E_RECORDED, E_QUEUED, E_BUILDING, E_READY, E_TAKEN, E_CLAIMED, E_FAILED };
++
++typedef struct {
++    uint64_t key;
++    int      st;
++    char*    payload;      /* vs, ps, state back to back (queued records) */
++    uint32_t vs_len, ps_len, state_len;
++    void*    obj;
++} PcEntry;
++
++struct rsx_pcache {
++    char dir[1024];
++    char stamp[64];
++    rsx_pcache_build_fn build;
++    rsx_pcache_free_fn  free_fn;
++    void* user;
++
++    pthread_mutex_t lock;
++    pthread_cond_t  cond;
++    PcEntry* e;  uint32_t n, cap;
++    uint32_t* index; uint32_t index_cap;   /* open addressing, entry + 1 */
++    uint32_t next;                          /* next entry a worker looks at */
++    uint32_t pending;                       /* queued or building */
++    pthread_t* threads; uint32_t nthreads;
++    uint64_t t_start, t_end;
++    rsx_pcache_stats stats;
++};
++
++static uint64_t fnv(uint64_t h, const void* p, size_t n)
++{
++    const unsigned char* b = p;
++    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 0x100000001b3ull; }
++    return h;
++}
++
++uint64_t rsx_pcache_key(const rsx_pcache_desc* d)
++{
++    uint64_t h = 0xcbf29ce484222325ull;
++    const uint32_t lens[3] = { d->vs_len, d->ps_len, d->state_len };
++    h = fnv(h, lens, sizeof lens);
++    h = fnv(h, d->vs, d->vs_len);
++    h = fnv(h, d->ps, d->ps_len);
++    h = fnv(h, d->state, d->state_len);
++    return h;
++}
++
++static uint64_t now_ns(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++
++/* ---- the key table (caller holds the lock) ----------------------------- */
++
++static uint32_t slot_of(uint64_t key, uint32_t cap)
++{
++    return (uint32_t)(((key ^ (key >> 29)) * 0x9E3779B97F4A7C15ull) >> 32) & (cap - 1);
++}
++
++static void index_put(rsx_pcache* c, uint32_t i)
++{
++    uint32_t s = slot_of(c->e[i].key, c->index_cap);
++    while (c->index[s]) s = (s + 1) & (c->index_cap - 1);
++    c->index[s] = i + 1;
++}
++
++static PcEntry* find(rsx_pcache* c, uint64_t key)
++{
++    if (!c->index_cap) return NULL;
++    uint32_t s = slot_of(key, c->index_cap);
++    while (c->index[s]) {
++        PcEntry* x = &c->e[c->index[s] - 1];
++        if (x->key == key) return x;
++        s = (s + 1) & (c->index_cap - 1);
++    }
++    return NULL;
++}
++
++static PcEntry* add(rsx_pcache* c, uint64_t key)
++{
++    if (c->n == c->cap) {
++        const uint32_t nc = c->cap ? c->cap * 2 : 256;
++        PcEntry* ne = realloc(c->e, nc * sizeof *ne);
++        if (!ne) return NULL;
++        c->e = ne; c->cap = nc;
++    }
++    if ((c->n + 1) * 2 > c->index_cap) {
++        const uint32_t ic = c->index_cap ? c->index_cap * 2 : 512;
++        uint32_t* ni = calloc(ic, sizeof *ni);
++        if (!ni) return NULL;
++        free(c->index);
++        c->index = ni; c->index_cap = ic;
++        for (uint32_t i = 0; i < c->n; i++) index_put(c, i);
++    }
++    PcEntry* x = &c->e[c->n];
++    memset(x, 0, sizeof *x);
++    x->key = key;
++    c->n++;
++    index_put(c, c->n - 1);
++    return x;
++}
++
++/* ---- open / load ------------------------------------------------------- */
++
++rsx_pcache* rsx_pcache_open(const char* dir, const char* stamp,
++                            rsx_pcache_build_fn build, rsx_pcache_free_fn free_fn,
++                            void* user)
++{
++    if (!dir || !*dir || strlen(dir) >= 1000) return NULL;
++    rsx_pcache* c = calloc(1, sizeof *c);
++    if (!c) return NULL;
++    snprintf(c->dir, sizeof c->dir, "%s", dir);
++    snprintf(c->stamp, sizeof c->stamp, "%s", stamp ? stamp : "");
++    c->build = build; c->free_fn = free_fn; c->user = user;
++    pthread_mutex_init(&c->lock, NULL);
++    pthread_cond_init(&c->cond, NULL);
++    return c;
++}
++
++/* One record file -> a queued entry, or 0 (rejected). Caller holds the lock. */
++static int load_one(rsx_pcache* c, const char* path)
++{
++    FILE* f = fopen(path, "rb");
++    if (!f) return 0;
++    PcHeader h;
++    int ok = fread(&h, sizeof h, 1, f) == 1 && h.magic == PC_MAGIC &&
++             h.format == PC_FORMAT && memcmp(h.stamp, c->stamp, sizeof h.stamp) == 0 &&
++             h.vs_len && h.ps_len && h.vs_len <= PC_MAX_TEXT && h.ps_len <= PC_MAX_TEXT &&
++             h.state_len <= 65536;
++    char* payload = NULL;
++    const size_t total = ok ? (size_t)h.vs_len + h.ps_len + h.state_len : 0;
++    if (ok) {
++        payload = malloc(total + 1);
++        ok = payload && fread(payload, 1, total, f) == total && fgetc(f) == EOF;
++    }
++    fclose(f);
++    if (ok) ok = fnv(0xcbf29ce484222325ull, payload, total) == h.sum;
++    if (ok) {
++        rsx_pcache_desc d = { payload, h.vs_len, payload + h.vs_len, h.ps_len,
++                              payload + h.vs_len + h.ps_len, h.state_len };
++        ok = rsx_pcache_key(&d) == h.key && !find(c, h.key);
++    }
++    if (ok) {
++        PcEntry* x = add(c, h.key);
++        ok = x != NULL;
++        if (ok) {
++            x->st = E_QUEUED; x->payload = payload;
++            x->vs_len = h.vs_len; x->ps_len = h.ps_len; x->state_len = h.state_len;
++        }
++    }
++    if (!ok) free(payload);
++    return ok;
++}
++
++typedef struct { char name[32]; time_t mt; long mtn; } PcFile;
++static int by_mtime(const void* a, const void* b)
++{
++    const PcFile* x = a; const PcFile* y = b;
++    if (x->mt != y->mt) return x->mt < y->mt ? -1 : 1;
++    if (x->mtn != y->mtn) return x->mtn < y->mtn ? -1 : 1;
++    return strcmp(x->name, y->name);
++}
++
++uint32_t rsx_pcache_load(rsx_pcache* c)
++{
++    if (!c) return 0;
++    DIR* d = opendir(c->dir);
++    if (!d) return 0;
++    PcFile* files = NULL; uint32_t nf = 0, capf = 0;
++    struct dirent* de;
++    char path[1100];
++    while ((de = readdir(d))) {
++        const size_t l = strlen(de->d_name);
++        if (l != 21 || strcmp(de->d_name + 16, ".pipe") != 0) continue;
++        snprintf(path, sizeof path, "%s/%s", c->dir, de->d_name);
++        struct stat sb;
++        if (stat(path, &sb) != 0) continue;
++        if (nf == capf) {
++            capf = capf ? capf * 2 : 256;
++            PcFile* nfs = realloc(files, capf * sizeof *nfs);
++            if (!nfs) break;
++            files = nfs;
++        }
++        snprintf(files[nf].name, sizeof files[nf].name, "%s", de->d_name);
++#ifdef __APPLE__
++        files[nf].mt = sb.st_mtimespec.tv_sec;
++        files[nf].mtn = sb.st_mtimespec.tv_nsec;
++#else
++        files[nf].mt = sb.st_mtim.tv_sec;
++        files[nf].mtn = sb.st_mtim.tv_nsec;
++#endif
++        nf++;
++    }
++    closedir(d);
++    if (nf) qsort(files, nf, sizeof *files, by_mtime);
++    uint32_t loaded = 0;
++    pthread_mutex_lock(&c->lock);
++    for (uint32_t i = 0; i < nf; i++) {
++        snprintf(path, sizeof path, "%s/%s", c->dir, files[i].name);
++        if (load_one(c, path)) loaded++;
++        else c->stats.rejected++;
++    }
++    c->stats.loaded += loaded;
++    c->pending += loaded;
++    pthread_mutex_unlock(&c->lock);
++    free(files);
++    return loaded;
++}
++
++/* ---- prewarm ----------------------------------------------------------- */
++
++static void* worker(void* arg)
++{
++    rsx_pcache* c = arg;
++    pthread_mutex_lock(&c->lock);
++    for (;;) {
++        while (c->next < c->n && c->e[c->next].st != E_QUEUED) c->next++;
++        if (c->next >= c->n) break;
++        const uint32_t i = c->next++;
++        c->e[i].st = E_BUILDING;
++        /* The payload is not freed while BUILDING; the entry array may move
++         * (record() adds), so only the payload pointer is carried out. */
++        const char* p = c->e[i].payload;
++        rsx_pcache_desc d = { p, c->e[i].vs_len, p + c->e[i].vs_len, c->e[i].ps_len,
++                              p + c->e[i].vs_len + c->e[i].ps_len, c->e[i].state_len };
++        pthread_mutex_unlock(&c->lock);
++        void* obj = c->build ? c->build(c->user, &d) : NULL;
++        pthread_mutex_lock(&c->lock);
++        PcEntry* x = &c->e[i];
++        x->obj = obj;
++        x->st = obj ? E_READY : E_FAILED;
++        free(x->payload); x->payload = NULL;
++        if (obj) c->stats.built++; else c->stats.failed++;
++        c->stats.done++;
++        c->pending--;
++        c->t_end = now_ns();
++        pthread_cond_broadcast(&c->cond);
++    }
++    pthread_mutex_unlock(&c->lock);
++    return NULL;
++}
++
++void rsx_pcache_start(rsx_pcache* c, uint32_t threads)
++{
++    if (!c || c->threads) return;
++    if (threads < 1) threads = 1;
++    c->threads = calloc(threads, sizeof *c->threads);
++    if (!c->threads) return;
++    pthread_mutex_lock(&c->lock);
++    c->t_start = c->t_end = now_ns();
++    pthread_mutex_unlock(&c->lock);
++    for (uint32_t i = 0; i < threads; i++)
++        if (pthread_create(&c->threads[c->nthreads], NULL, worker, c) == 0) c->nthreads++;
++}
++
++void* rsx_pcache_take(rsx_pcache* c, uint64_t key, int* how)
++{
++    int h = RSX_PCACHE_MISS;
++    void* obj = NULL;
++    if (c) {
++        pthread_mutex_lock(&c->lock);
++        PcEntry* x = find(c, key);
++        int waited = 0;
++        while (x && x->st == E_BUILDING) {
++            waited = 1;
++            pthread_cond_wait(&c->cond, &c->lock);
++            x = find(c, key);            /* the table may have grown */
++        }
++        if (!x || x->st == E_RECORDED || x->st == E_TAKEN || x->st == E_CLAIMED) {
++            c->stats.misses++;
++        } else if (x->st == E_QUEUED || x->st == E_FAILED) {
++            if (x->st == E_QUEUED) {
++                free(x->payload); x->payload = NULL;
++                c->pending--;
++                pthread_cond_broadcast(&c->cond);
++            }
++            x->st = E_CLAIMED;
++            c->stats.claimed++;
++            h = RSX_PCACHE_CLAIMED;
++        } else {                          /* E_READY */
++            obj = x->obj; x->obj = NULL;
++            x->st = E_TAKEN;
++            if (waited) { c->stats.waited++; h = RSX_PCACHE_WAITED; }
++            else        { c->stats.ready_hits++; h = RSX_PCACHE_READY; }
++        }
++        pthread_mutex_unlock(&c->lock);
++    }
++    if (how) *how = h;
++    return obj;
++}
++
++/* ---- record ------------------------------------------------------------ */
++
++int rsx_pcache_record(rsx_pcache* c, const rsx_pcache_desc* d)
++{
++    if (!c || !d || !d->vs_len || !d->ps_len) return 0;
++    const uint64_t key = rsx_pcache_key(d);
++    pthread_mutex_lock(&c->lock);
++    if (find(c, key)) { pthread_mutex_unlock(&c->lock); return 0; }
++    PcEntry* x = add(c, key);
++    if (x) x->st = E_RECORDED;
++    pthread_mutex_unlock(&c->lock);
++    if (!x) return 0;
++
++    uint64_t sum = 0xcbf29ce484222325ull;
++    sum = fnv(sum, d->vs, d->vs_len);
++    sum = fnv(sum, d->ps, d->ps_len);
++    sum = fnv(sum, d->state, d->state_len);
++    PcHeader h;
++    memset(&h, 0, sizeof h);
++    h.magic = PC_MAGIC; h.format = PC_FORMAT;
++    memcpy(h.stamp, c->stamp, sizeof h.stamp);
++    h.key = key;
++    h.vs_len = d->vs_len; h.ps_len = d->ps_len; h.state_len = d->state_len;
++    h.sum = sum;
++    char path[1100], tmp[1200];
++    snprintf(path, sizeof path, "%s/%016llx.pipe", c->dir, (unsigned long long)key);
++    snprintf(tmp, sizeof tmp, "%s.%d.%p.tmp", path, (int)getpid(), (void*)pthread_self());
++    FILE* f = fopen(tmp, "wb");
++    if (!f) return 0;
++    int ok = fwrite(&h, sizeof h, 1, f) == 1 &&
++             fwrite(d->vs, 1, d->vs_len, f) == d->vs_len &&
++             fwrite(d->ps, 1, d->ps_len, f) == d->ps_len &&
++             (!d->state_len || fwrite(d->state, 1, d->state_len, f) == d->state_len);
++    ok = (fclose(f) == 0) && ok;
++    if (!ok || rename(tmp, path) != 0) { remove(tmp); return 0; }
++    pthread_mutex_lock(&c->lock);
++    c->stats.recorded++;
++    pthread_mutex_unlock(&c->lock);
++    return 1;
++}
++
++/* ---- stats / close ----------------------------------------------------- */
++
++void rsx_pcache_get_stats(rsx_pcache* c, rsx_pcache_stats* out)
++{
++    if (!out) return;
++    memset(out, 0, sizeof *out);
++    if (!c) return;
++    pthread_mutex_lock(&c->lock);
++    *out = c->stats;
++    out->prewarm_ns = c->t_end - c->t_start;
++    pthread_mutex_unlock(&c->lock);
++}
++
++void rsx_pcache_wait_idle(rsx_pcache* c)
++{
++    if (!c) return;
++    pthread_mutex_lock(&c->lock);
++    while (c->pending && c->nthreads) pthread_cond_wait(&c->cond, &c->lock);
++    pthread_mutex_unlock(&c->lock);
++}
++
++void rsx_pcache_close(rsx_pcache* c)
++{
++    if (!c) return;
++    pthread_mutex_lock(&c->lock);
++    for (uint32_t i = 0; i < c->n; i++)       /* stop the workers early */
++        if (c->e[i].st == E_QUEUED) { c->e[i].st = E_CLAIMED; c->pending--; }
++    pthread_mutex_unlock(&c->lock);
++    for (uint32_t i = 0; i < c->nthreads; i++) pthread_join(c->threads[i], NULL);
++    for (uint32_t i = 0; i < c->n; i++) {
++        if (c->e[i].obj && c->free_fn) c->free_fn(c->user, c->e[i].obj);
++        free(c->e[i].payload);
++    }
++    free(c->threads); free(c->e); free(c->index);
++    pthread_mutex_destroy(&c->lock);
++    pthread_cond_destroy(&c->cond);
++    free(c);
++}
+diff --git a/libs/video/tests/test_pipeline_cache.c b/libs/video/tests/test_pipeline_cache.c
+new file mode 100644
+index 00000000..84ce711e
+--- /dev/null
++++ b/libs/video/tests/test_pipeline_cache.c
+@@ -0,0 +1,247 @@
++/*
++ * test_pipeline_cache.c -- the persistent pipeline record and its prewarm
++ * (libs/video/rsx_pipeline_cache.c). Run by tools/test_pipeline_cache.py.
++ */
++#include "rsx_pipeline_cache.h"
++
++#include <dirent.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++static int failures;
++#define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: CHECK(%s) failed\n", \
++                     __FILE__, __LINE__, #c); failures++; } } while (0)
++
++static char g_dir[256];
++
++static void clear_dir(void)
++{
++    DIR* d = opendir(g_dir);
++    if (!d) return;
++    struct dirent* e;
++    char p[512];
++    while ((e = readdir(d))) {
++        if (e->d_name[0] == '.') continue;
++        snprintf(p, sizeof p, "%s/%s", g_dir, e->d_name);
++        unlink(p);
++    }
++    closedir(d);
++}
++
++typedef struct { uint32_t a, b, c; } State;
++
++static rsx_pcache_desc mk(const char* vs, const char* ps, const State* s)
++{
++    rsx_pcache_desc d = { vs, (uint32_t)strlen(vs), ps, (uint32_t)strlen(ps),
++                          s, (uint32_t)sizeof *s };
++    return d;
++}
++
++/* The fake backend: an object is a malloc'd copy of the key. */
++static atomic_int g_builds;
++static atomic_int g_gate_closed;
++static atomic_int g_in_build;
++static void* fake_build(void* user, const rsx_pcache_desc* d)
++{
++    (void)user;
++    atomic_fetch_add(&g_in_build, 1);
++    while (atomic_load(&g_gate_closed)) usleep(1000);
++    uint64_t* o = malloc(sizeof *o);
++    *o = rsx_pcache_key(d);
++    atomic_fetch_add(&g_builds, 1);
++    return o;
++}
++static void fake_free(void* user, void* o) { (void)user; free(o); }
++
++static void test_cache_key_changes_on_each_state_part(void)
++{
++    State s = { 1, 2, 3 };
++    rsx_pcache_desc d = mk("vs", "ps", &s);
++    const uint64_t k = rsx_pcache_key(&d);
++    State s2;
++    for (int part = 0; part < 3; part++) {
++        s2 = s;
++        ((uint32_t*)&s2)[part] ^= 0x100u;
++        rsx_pcache_desc e = mk("vs", "ps", &s2);
++        CHECK(rsx_pcache_key(&e) != k);
++    }
++    rsx_pcache_desc e = mk("vs ", "ps", &s);  CHECK(rsx_pcache_key(&e) != k);
++    e = mk("vs", "ps ", &s);                  CHECK(rsx_pcache_key(&e) != k);
++    /* Moving a byte from one program to the other is a different key. */
++    e = mk("v", "sps", &s);                   CHECK(rsx_pcache_key(&e) != k);
++    e = mk("vs", "ps", &s);                   CHECK(rsx_pcache_key(&e) == k);
++}
++
++static void record_three(const char* stamp)
++{
++    rsx_pcache* c = rsx_pcache_open(g_dir, stamp, fake_build, fake_free, NULL);
++    CHECK(c != NULL);
++    State s[3] = { { 1, 0, 0 }, { 2, 0, 0 }, { 3, 0, 0 } };
++    for (int i = 0; i < 3; i++) {
++        rsx_pcache_desc d = mk("vs_main", "ps_main", &s[i]);
++        CHECK(rsx_pcache_record(c, &d) == 1);
++        CHECK(rsx_pcache_record(c, &d) == 0);   /* once per key */
++    }
++    rsx_pcache_close(c);
++}
++
++static void test_cache_from_other_stamp_ignored(void)
++{
++    clear_dir();
++    record_three("build-A");
++    rsx_pcache* c = rsx_pcache_open(g_dir, "build-B", fake_build, fake_free, NULL);
++    CHECK(rsx_pcache_load(c) == 0);
++    rsx_pcache_stats st; rsx_pcache_get_stats(c, &st);
++    CHECK(st.rejected == 3);
++    State s = { 1, 0, 0 };
++    rsx_pcache_desc d = mk("vs_main", "ps_main", &s);
++    int how = -1;
++    CHECK(rsx_pcache_take(c, rsx_pcache_key(&d), &how) == NULL && how == RSX_PCACHE_MISS);
++    rsx_pcache_close(c);
++    c = rsx_pcache_open(g_dir, "build-A", fake_build, fake_free, NULL);
++    CHECK(rsx_pcache_load(c) == 3);
++    rsx_pcache_close(c);
++    CHECK(rsx_pcache_open("", "x", fake_build, fake_free, NULL) == NULL);
++}
++
++static void corrupt_one(long at)
++{
++    DIR* d = opendir(g_dir);
++    struct dirent* e;
++    char p[512] = "";
++    while ((e = readdir(d)))
++        if (strstr(e->d_name, ".pipe")) { snprintf(p, sizeof p, "%s/%s", g_dir, e->d_name); break; }
++    closedir(d);
++    FILE* f = fopen(p, "r+b");
++    CHECK(f != NULL);
++    if (!f) return;
++    if (at < 0) { fseek(f, 0, SEEK_END); at += ftell(f); }
++    fseek(f, at, SEEK_SET);
++    int ch = fgetc(f);
++    fseek(f, at, SEEK_SET);
++    fputc(ch ^ 0x5A, f);
++    fclose(f);
++}
++
++static void test_corrupt_cache_file_rejected(void)
++{
++    /* A payload byte (the state's last byte), then the header's magic. */
++    for (int round = 0; round < 2; round++) {
++        clear_dir();
++        record_three("build-A");
++        corrupt_one(round == 0 ? -1 : 0);
++        rsx_pcache* c = rsx_pcache_open(g_dir, "build-A", fake_build, fake_free, NULL);
++        CHECK(rsx_pcache_load(c) == 2);
++        rsx_pcache_stats st; rsx_pcache_get_stats(c, &st);
++        CHECK(st.rejected == 1);
++        rsx_pcache_close(c);
++    }
++    /* A file cut short. */
++    clear_dir();
++    record_three("build-A");
++    DIR* d = opendir(g_dir);
++    struct dirent* e;
++    char p[512] = "";
++    while ((e = readdir(d)))
++        if (strstr(e->d_name, ".pipe")) { snprintf(p, sizeof p, "%s/%s", g_dir, e->d_name); break; }
++    closedir(d);
++    CHECK(truncate(p, 20) == 0);
++    rsx_pcache* c = rsx_pcache_open(g_dir, "build-A", fake_build, fake_free, NULL);
++    CHECK(rsx_pcache_load(c) == 2);
++    rsx_pcache_close(c);
++}
++
++static void test_prewarm_builds_recorded_pipelines(void)
++{
++    clear_dir();
++    record_three("build-A");
++    atomic_store(&g_builds, 0);
++    rsx_pcache* c = rsx_pcache_open(g_dir, "build-A", fake_build, fake_free, NULL);
++    CHECK(rsx_pcache_load(c) == 3);
++    rsx_pcache_start(c, 2);
++    rsx_pcache_wait_idle(c);
++    CHECK(atomic_load(&g_builds) == 3);
++    for (uint32_t i = 1; i <= 3; i++) {
++        State s = { i, 0, 0 };
++        rsx_pcache_desc d = mk("vs_main", "ps_main", &s);
++        const uint64_t k = rsx_pcache_key(&d);
++        int how = -1;
++        uint64_t* o = rsx_pcache_take(c, k, &how);
++        CHECK(o != NULL && how == RSX_PCACHE_READY && *o == k);
++        free(o);
++        /* Taken once: the next draw with this key is the backend's own
++         * table's business; the cache hands it back as a miss. */
++        CHECK(rsx_pcache_take(c, k, &how) == NULL);
++    }
++    rsx_pcache_stats st; rsx_pcache_get_stats(c, &st);
++    CHECK(st.built == 3 && st.ready_hits == 3 && st.loaded == 3);
++    rsx_pcache_close(c);
++}
++
++typedef struct { rsx_pcache* c; uint64_t key; void* got; int how; atomic_int done; } Taker;
++static void* taker(void* p)
++{
++    Taker* t = p;
++    t->got = rsx_pcache_take(t->c, t->key, &t->how);
++    atomic_store(&t->done, 1);
++    return NULL;
++}
++
++static void test_draw_waits_for_pipeline_in_flight_never_dropped(void)
++{
++    clear_dir();
++    record_three("build-A");
++    atomic_store(&g_in_build, 0);
++    atomic_store(&g_gate_closed, 1);
++    rsx_pcache* c = rsx_pcache_open(g_dir, "build-A", fake_build, fake_free, NULL);
++    CHECK(rsx_pcache_load(c) == 3);
++    rsx_pcache_start(c, 1);            /* one worker: record 1 builds, 2 and 3 wait */
++    for (int i = 0; i < 2000 && atomic_load(&g_in_build) == 0; i++) usleep(1000);
++    CHECK(atomic_load(&g_in_build) == 1);
++    if (atomic_load(&g_in_build) != 1) { atomic_store(&g_gate_closed, 0); rsx_pcache_close(c); return; }
++
++    State s1 = { 1, 0, 0 }, s3 = { 3, 0, 0 };
++    rsx_pcache_desc d1 = mk("vs_main", "ps_main", &s1);
++    rsx_pcache_desc d3 = mk("vs_main", "ps_main", &s3);
++    /* Queued, not started: the draw claims it and builds it itself now. */
++    int how = -1;
++    CHECK(rsx_pcache_take(c, rsx_pcache_key(&d3), &how) == NULL && how == RSX_PCACHE_CLAIMED);
++
++    /* In flight: the draw waits, and gets the object, not a miss. */
++    Taker t = { c, rsx_pcache_key(&d1), NULL, -1, 0 };
++    pthread_t th;
++    pthread_create(&th, NULL, taker, &t);
++    usleep(50 * 1000);
++    CHECK(atomic_load(&t.done) == 0);  /* still waiting while the build runs */
++    atomic_store(&g_gate_closed, 0);
++    pthread_join(th, NULL);
++    CHECK(t.got != NULL && t.how == RSX_PCACHE_WAITED);
++    CHECK(t.got && *(uint64_t*)t.got == t.key);
++    free(t.got);
++    rsx_pcache_wait_idle(c);
++    rsx_pcache_stats st; rsx_pcache_get_stats(c, &st);
++    CHECK(st.waited == 1 && st.claimed == 1 && st.built == 2);
++    rsx_pcache_close(c);                 /* frees record 2, never taken */
++}
++
++int main(void)
++{
++    snprintf(g_dir, sizeof g_dir, "%s", "/tmp/rsx-pcache-XXXXXX");
++    const char* t = getenv("TMPDIR_TEST");
++    if (t) snprintf(g_dir, sizeof g_dir, "%s/rsx-pcache-XXXXXX", t);
++    if (!mkdtemp(g_dir)) { perror("mkdtemp"); return 2; }
++    test_cache_key_changes_on_each_state_part();
++    test_cache_from_other_stamp_ignored();
++    test_corrupt_cache_file_rejected();
++    test_prewarm_builds_recorded_pipelines();
++    test_draw_waits_for_pipeline_in_flight_never_dropped();
++    clear_dir();
++    rmdir(g_dir);
++    if (failures) { printf("test_pipeline_cache: %d failure(s)\n", failures); return 1; }
++    printf("test_pipeline_cache: all passed\n");
++    return 0;
++}
+diff --git a/tools/test_pipeline_cache.py b/tools/test_pipeline_cache.py
+new file mode 100644
+index 00000000..f54da835
+--- /dev/null
++++ b/tools/test_pipeline_cache.py
+@@ -0,0 +1,27 @@
++#!/usr/bin/env python3
++"""The persistent pipeline record and its boot-time prewarm: the key covers every part, a
++record from another build or a corrupt one is rejected, recorded pipelines are built ahead,
++and a draw waits for one in flight instead of being dropped
++(libs/video/tests/test_pipeline_cache.c, libs/video/rsx_pipeline_cache.c)."""
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++
++root = Path(__file__).resolve().parents[1]
++if os.name == 'nt':
++    print('SKIP: the pipeline cache fixture uses POSIX threads')
++    raise SystemExit(0)
++with tempfile.TemporaryDirectory(prefix='pipeline-cache-') as tmp:
++    binary = Path(tmp) / 'test'
++    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-UNDEBUG', '-Wall',
++                    '-pthread', '-I' + str(root / 'include'), '-I' + str(root / 'libs/video'),
++                    str(root / 'libs/video/tests/test_pipeline_cache.c'),
++                    str(root / 'libs/video/rsx_pipeline_cache.c'), '-o', str(binary)],
++                   check=True)
++    result = subprocess.run([str(binary)], timeout=60, capture_output=True, text=True,
++                            env=dict(os.environ, TMPDIR_TEST=tmp))
++    print(result.stdout.strip())
++    if result.returncode:
++        print(result.stderr[-4000:])
++        raise SystemExit('test_pipeline_cache failed')
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -522,6 +522,7 @@
+             add_executable(test_metal_poly_offset
+                 libs/video/tests/test_metal_poly_offset.m
+                 libs/video/rsx_shader_msl.cpp
++                libs/video/rsx_pipeline_cache.c
+                 libs/video/rsx_dispatch.c
+                 libs/video/rsx_vertex_compact.c
+                 libs/video/rsx_texture_layout.c
+diff --git a/tools/test_metal_color_snapshot_region.py b/tools/test_metal_color_snapshot_region.py
+--- a/tools/test_metal_color_snapshot_region.py
++++ b/tools/test_metal_color_snapshot_region.py
+@@ -13,7 +13,7 @@
+     binary = pathlib.Path(tmp) / "test"
+     subprocess.run(["clang", "-fobjc-arc", "-Iinclude", "-Ilibs/video",
+                     "libs/video/tests/test_metal_color_snapshot_region.m",
+-                    "libs/video/rsx_texture_layout.c", "libs/video/rsx_shader_msl.cpp",
++                    "libs/video/rsx_texture_layout.c", "libs/video/rsx_pipeline_cache.c", "libs/video/rsx_shader_msl.cpp",
+                     "-lc++", "-Wl,-dead_strip",
+                     "-framework", "Metal", "-framework", "Cocoa",
+                     "-framework", "QuartzCore", "-o", str(binary)],
+diff --git a/tools/test_metal_color_target_write.py b/tools/test_metal_color_target_write.py
+--- a/tools/test_metal_color_target_write.py
++++ b/tools/test_metal_color_target_write.py
+@@ -13,7 +13,7 @@
+     binary = pathlib.Path(tmp) / "test"
+     subprocess.run(["clang", "-fobjc-arc", "-Iinclude", "-Ilibs/video",
+                     "libs/video/tests/test_metal_color_target_write.m",
+-                    "libs/video/rsx_texture_layout.c", "libs/video/rsx_shader_msl.cpp",
++                    "libs/video/rsx_texture_layout.c", "libs/video/rsx_pipeline_cache.c", "libs/video/rsx_shader_msl.cpp",
+                     "-lc++", "-Wl,-dead_strip",
+                     "-framework", "Metal", "-framework", "Cocoa",
+                     "-framework", "QuartzCore", "-o", str(binary)],
+diff --git a/tools/test_metal_depth_as_color.py b/tools/test_metal_depth_as_color.py
+--- a/tools/test_metal_depth_as_color.py
++++ b/tools/test_metal_depth_as_color.py
+@@ -13,7 +13,7 @@
+     binary = pathlib.Path(tmp) / "test"
+     subprocess.run(["clang", "-fobjc-arc", "-Iinclude", "-Ilibs/video",
+                     "libs/video/tests/test_metal_depth_as_color.m",
+-                    "libs/video/rsx_texture_layout.c", "libs/video/rsx_shader_msl.cpp",
++                    "libs/video/rsx_texture_layout.c", "libs/video/rsx_pipeline_cache.c", "libs/video/rsx_shader_msl.cpp",
+                     "-lc++", "-Wl,-dead_strip",
+                     "-framework", "Metal", "-framework", "Cocoa",
+                     "-framework", "QuartzCore", "-o", str(binary)],
+diff --git a/tools/test_metal_independent_clears.py b/tools/test_metal_independent_clears.py
+--- a/tools/test_metal_independent_clears.py
++++ b/tools/test_metal_independent_clears.py
+@@ -12,7 +12,7 @@
+     binary = pathlib.Path(tmp) / "test"
+     subprocess.run(["clang", "-fobjc-arc", "-Iinclude", "-Ilibs/video",
+                     "libs/video/tests/test_metal_independent_clears.m",
+-                    "libs/video/rsx_texture_layout.c", "-Wl,-dead_strip",
++                    "libs/video/rsx_texture_layout.c", "libs/video/rsx_pipeline_cache.c", "-Wl,-dead_strip",
+                     "-framework", "Metal", "-framework", "Cocoa",
+                     "-framework", "QuartzCore", "-o", str(binary)],
+                    cwd=ROOT, check=True, timeout=60)
+diff --git a/tools/test_metal_present_rect.py b/tools/test_metal_present_rect.py
+--- a/tools/test_metal_present_rect.py
++++ b/tools/test_metal_present_rect.py
+@@ -13,7 +13,7 @@
+     binary = pathlib.Path(tmp) / "test"
+     subprocess.run(["clang", "-fobjc-arc", "-Iinclude", "-Ilibs/video",
+                     "libs/video/tests/test_metal_present_rect.m",
+-                    "libs/video/rsx_texture_layout.c", "libs/video/rsx_shader_msl.cpp",
++                    "libs/video/rsx_texture_layout.c", "libs/video/rsx_pipeline_cache.c", "libs/video/rsx_shader_msl.cpp",
+                     "-lc++", "-Wl,-dead_strip",
+                     "-framework", "Metal", "-framework", "Cocoa",
+                     "-framework", "QuartzCore", "-o", str(binary)],
+diff --git a/tools/test_metal_rect_clears.py b/tools/test_metal_rect_clears.py
+--- a/tools/test_metal_rect_clears.py
++++ b/tools/test_metal_rect_clears.py
+@@ -12,7 +12,7 @@
+     binary = pathlib.Path(tmp) / "test"
+     subprocess.run(["clang", "-fobjc-arc", "-Iinclude", "-Ilibs/video",
+                     "libs/video/tests/test_metal_rect_clears.m",
+-                    "libs/video/rsx_texture_layout.c", "-Wl,-dead_strip",
++                    "libs/video/rsx_texture_layout.c", "libs/video/rsx_pipeline_cache.c", "-Wl,-dead_strip",
+                     "-framework", "Metal", "-framework", "Cocoa",
+                     "-framework", "QuartzCore", "-o", str(binary)],
+                    cwd=ROOT, check=True, timeout=60)

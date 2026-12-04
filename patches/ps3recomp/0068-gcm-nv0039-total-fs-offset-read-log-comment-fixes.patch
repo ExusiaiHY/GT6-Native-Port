@@ -1,0 +1,204 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] GCM: NV0039 running total on flips; cellFs offset-read log
+ names buffer, contents, caller and path; comment corrections
+
+Upstream: not yet submitted; written to be upstreamed (generic)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0067)
+
+What: (0) the NV0039 running total ("[NV0039] N copies, B bytes, R
+refused") was printed every 4,096 copies; a title copies a few hundred
+times a run (Gran Turismo 6: about 350 in 330 s), so it never came. It
+is now printed on the first copy and then every GCM_NV0039_TOTAL_FLIPS
+(600) flips when a total changed since the last line.
+(1) PS3_FSLOG's line for cellFsReadWithOffset / cellFsWriteWithOffset
+also names the guest buffer, how many of the transfer's 64-byte blocks
+hold a non-zero byte (a read or write of all zeros stands out), the
+guest caller (LR) and the file's guest path. Used to show which file
+reads land where (none of Gran Turismo 6's drive-load reads has a
+destination in RSX memory).
+(2) comment corrections (0067's text): the copies on subchannel 1 are
+about 350 small local-to-local copies, not "the car's textures" (in
+cellGcmSys.c and test_gcm_nv0039.c); the old 2D-engine binding map
+(NV0039 on 1/6, NV3089 on 5) is replaced by a pointer to the bindings
+block and a note that subchannels 2-7 are still routed by number on the
+2D path; NV0039's start values (main in, local out) are the port's
+choice, not a stated libgcm default (the title sets both before every
+copy).
+(3) test_color_feedback_engine.c: a depth written after every colour
+sibling at an address is read instead of a sibling (fails with the
+depth-newer rule removed).
+Tests: test_gcm_nv0039.c (the first copy logs the total; no line before
+the interval; a changed total at the interval; an unchanged one not
+again), test_color_feedback_engine.c (99 checks).
+Reference: none; nothing in this patch models another implementation.
+---
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index b6b9f49e..266ae6c3 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -171,11 +171,13 @@ int cellGcm_take_flip_pending(void)
+ /* The flip now names this buffer. The shared draw engine presents on the
+  * host's call and only learns a buffer from 0xE944 by itself, so it would
+  * keep presenting display buffer 0 for a title that flips through 0xFEAD. */
++static void gcm_nv0039_flip_tick(void);
+ static void gcm_set_current_display_buffer(u32 bufferId)
+ {
+     s_current_display_buffer_id = bufferId;
+     if (rsx_draw_engine_enabled())
+         rsx_draw_engine_note_flip(bufferId);
++    gcm_nv0039_flip_tick();
+ }
+ 
+ 
+@@ -1066,9 +1068,10 @@ static u32 s_fifo_calloff = 0;
+ /* ---------------------------------------------------------------------------
+  * 2D transfer engines (FIFO subchannels != 0).
+  *
+- * libgcm binds: sub 1/6 = NV0039 (m2mf buffer copy), sub 2 = NV3062 (context
+- * surface 2D), sub 3 = NV309E (swizzled surface), sub 4 = NV308A (image from
+- * CPU / inline transfer), sub 5 = NV3089 (scaled image).
++ * Subchannel bindings: see "Subchannel bindings and NV0039" below (libgcm's
++ * defaults: NV0039 1, NV3062 3, NV309E 4, NV308A 5, NV3089 6; 0068 corrects
++ * an older map here). Subchannel 1 follows its tracked SET_OBJECT; this 2D
++ * path still routes subchannels 2-7 by their number, not by a binding.
+  *
+  * cellGcmSetFragmentProgramParameter patches a fragment program's inline
+  * constants by emitting NV3062 (destination surface) + NV308A (COLOR data
+@@ -1384,8 +1387,8 @@ static void nv3089_blit(void)
+  * NV3062 to 3, NV309E to 4, NV308A to 5 and NV3089 to 6; that is done in its
+  * initial command buffer, which the HLE init does not write, so a title that
+  * keeps those bindings never sends SET_OBJECT at all. Gran Turismo 6 is one:
+- * its cellGcmSetTransferData copies (the car's textures into RSX local
+- * memory) arrive on subchannel 1 with no binding. The walker used to hand
++ * its cellGcmSetTransferData copies (about 350 small local-to-local
++ * copies in its first 330 s) arrive on subchannel 1 with no binding. The walker used to hand
+  * subchannel 1 to the 3D engine (one title binds NV4097 there), so those
+  * copies never ran, their destination stayed zero, and their parameters
+  * (0x030C..0x0328) landed in NV4097's alpha and blend registers. Now a
+@@ -1449,10 +1452,35 @@ static struct {
+     u32 line_len, lines;    /* 0x031C bytes (columns) a line / 0x0320 lines */
+     u32 fmt;                /* 0x0324: (out stride << 8) | in stride */
+     u64 copies, bytes, refused;
+-} s_nv0039 = { 0xFEED0001u, 0xFEED0000u };   /* libgcm's defaults: main in, local out */
++} s_nv0039 = { 0xFEED0001u, 0xFEED0000u };   /* the port's start values (main in, local out);
++                                                 * GT6 sets 0x0184 and 0x0188 before every copy */
+ 
+ u64 gcm_nv0039_copies(void) { return s_nv0039.copies; }
+ 
++/* The running totals on stderr ("[NV0039] N copies, B bytes, R refused";
++ * the harness reports the last one). A title copies a few hundred times a
++ * run (GT6: about 350 in 330 s), so a line every 4,096 copies never came;
++ * now one every GCM_NV0039_TOTAL_FLIPS flips (600) when a total changed
++ * since the last line, and on the first copy. */
++#define GCM_NV0039_TOTAL_FLIPS 600u
++static u64 s_nv0039_logged_copies, s_nv0039_logged_refused;
++static u32 s_nv0039_flips;
++static void gcm_nv0039_total_log(void)
++{
++    s_nv0039_logged_copies = s_nv0039.copies;
++    s_nv0039_logged_refused = s_nv0039.refused;
++    fprintf(stderr, "[NV0039] %llu copies, %llu bytes, %llu refused\n",
++            (unsigned long long)s_nv0039.copies, (unsigned long long)s_nv0039.bytes,
++            (unsigned long long)s_nv0039.refused);
++}
++static void gcm_nv0039_flip_tick(void)
++{
++    if (++s_nv0039_flips < GCM_NV0039_TOTAL_FLIPS) return;
++    s_nv0039_flips = 0;
++    if (s_nv0039.copies != s_nv0039_logged_copies || s_nv0039.refused != s_nv0039_logged_refused)
++        gcm_nv0039_total_log();
++}
++
+ /* NV0039_BUFFER_NOTIFY (0x0328): run the copy. `lines` lines of `line_len`
+  * columns; a column is one byte, read every in-stride bytes and written every
+  * out-stride bytes (both 1 for a plain copy); lines are `pitch` apart, and a
+@@ -1527,10 +1555,7 @@ static void gcm_nv0039_copy(void)
+           fprintf(stderr, "[NV0039] copy %s 0x%08X -> %s 0x%08X, %u bytes x %u lines, pitch %d/%d,"
+                           " strides %u/%u\n", lin ? "local" : "main", s_nv0039.off_in,
+                   lout ? "local" : "main", s_nv0039.off_out, len, lines, (int)pin, (int)pout, sin, sout); }
+-      if ((s_nv0039.copies & 4095u) == 0)
+-          fprintf(stderr, "[NV0039] %llu copies, %llu bytes, %llu refused\n",
+-                  (unsigned long long)s_nv0039.copies, (unsigned long long)s_nv0039.bytes,
+-                  (unsigned long long)s_nv0039.refused); }
++      if (s_nv0039.copies == 1u) gcm_nv0039_total_log(); }
+ }
+ 
+ static void gcm_nv0039_method(u32 method, u32 data)
+diff --git a/libs/video/tests/test_color_feedback_engine.c b/libs/video/tests/test_color_feedback_engine.c
+index b45c6376..5210b8c2 100644
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -119,6 +119,10 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+    T(eng_surface_for_texture(RSX_LOCATION_LOCAL,0x40000,0xBA,&nw)==rgba&&g.siblings_stale==st+1,"an FP16 sibling 8 frames older than the newest write is passed over, and counted");
+    T(eng_surface_for_texture(RSX_LOCATION_LOCAL,0x40000,0x81,&nw)==rgba,"a format no sibling has (B8) takes the newest");
+    g.surfaces[fp16].write_frame=9;}
++  /* 0068 (batch 7 review M-2): a depth written after every colour sibling at the address is
++   * read instead of any of them (the shadow copy's zeta, read through guest memory). */
++  {const u32 nd=stub.n_draw;g.zdepths[zs].depth_serial=++g.write_serial;draw_triangle();
++   T(stub.n_draw==nd+1&&s_bind_src[0]!='S'&&s_bind_src[0]!='?',"a depth newer than every colour sibling at the address is read, not a sibling");}
+   T(g.surfaces_shared==1,"the surface made beside another is counted once");down();}
+  /* SET_SURFACE_COLOR_TARGET NONE (a depth-only pass) writes no colour: its colour
+   * registers must not replace the target at that address. GT6's shadow pass leaves colour
+diff --git a/libs/video/tests/test_gcm_nv0039.c b/libs/video/tests/test_gcm_nv0039.c
+index 068aca6a..f5be751d 100644
+--- a/libs/video/tests/test_gcm_nv0039.c
++++ b/libs/video/tests/test_gcm_nv0039.c
+@@ -2,8 +2,8 @@
+  *
+  * libgcm binds NV0039 to subchannel 1 in its start-up command buffer, which the HLE init
+  * does not write, so a title that keeps the default bindings sends its
+- * cellGcmSetTransferData copies on subchannel 1 with no SET_OBJECT (Gran Turismo 6 loads its
+- * car textures into RSX local memory that way). The walker handed subchannel 1 to the 3D
++ * cellGcmSetTransferData copies on subchannel 1 with no SET_OBJECT (Gran Turismo 6 does: about
++ * 350 small local-to-local copies in its first 330 s). The walker handed subchannel 1 to the 3D
+  * engine: the copies never ran, and their parameters landed in NV4097's alpha and blend
+  * registers. It also fed every 2D subchannel's methods to the engine's register file.
+  *
+@@ -195,6 +195,18 @@ int main(void)
+     run();
+     check(gcm_nv0039_copies() == before + 1, "SET_OBJECT NV0039 on subchannel 1 makes it a copy engine again");
+ 
++    /* 6. 0068: the running total reaches stderr on the first copy and then every
++     * GCM_NV0039_TOTAL_FLIPS flips when it changed (a line every 4,096 copies never came). */
++    check(s_nv0039_logged_copies == 1, "the first copy logs the total");
++    s_nv0039_flips = 0;
++    for (u32 i = 0; i + 1 < GCM_NV0039_TOTAL_FLIPS; i++) gcm_set_current_display_buffer(0);
++    check(s_nv0039_logged_copies == 1, "no total line before GCM_NV0039_TOTAL_FLIPS flips");
++    gcm_set_current_display_buffer(0);
++    check(s_nv0039_logged_copies == gcm_nv0039_copies(), "a changed total is logged at the flip that completes the interval");
++    const u64 logged = s_nv0039_logged_copies;
++    for (u32 i = 0; i < GCM_NV0039_TOTAL_FLIPS; i++) gcm_set_current_display_buffer(0);
++    check(s_nv0039_logged_copies == logged && s_nv0039_flips == 0, "an unchanged total is not logged again");
++
+     printf("[gcm_nv0039] %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
+     free(vm_base);
+     return fails ? 1 : 0;
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+index 3bc64888..887bf391 100644
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -1351,10 +1351,20 @@ static void fs_rw_with_offset(ppu_context* ctx, bool write)
+     if (write) fflush(f);
+     if (pos >= 0) HOST_FSEEK64(f, pos);
+     HOST_UNLOCKFILE(f);
+-    if (getenv("PS3_FSLOG"))
+-        fprintf(stderr, "[fs] %s with offset fd=%d off=%llu size=%llu -> %zu\n",
++    if (getenv("PS3_FSLOG")) {
++        /* nz: how many of the transfer's 64-byte blocks hold a non-zero byte (a read or a
++         * write of all zeros stands out). */
++        size_t nz = 0;
++        for (size_t o = 0; o < n; o += 64) {
++            const size_t e = o + 64 < n ? o + 64 : n;
++            for (size_t k = o; k < e; k++) if (vm_base[buf + k]) { nz++; break; }
++        }
++        fprintf(stderr, "[fs] %s with offset fd=%d off=%llu size=%llu -> %zu buf=0x%08X nz=%zu/%zu lr=0x%08X%s%s\n",
+                 write ? "write" : "read", fd, (unsigned long long)offset,
+-                (unsigned long long)size, n);
++                (unsigned long long)size, n, buf, nz, (n + 63) / 64, (uint32_t)ctx->lr,
++                (fd >= 0 && fd < FS_MAX && g_fd_path[fd][0]) ? " " : "",
++                (fd >= 0 && fd < FS_MAX) ? g_fd_path[fd] : "");
++    }
+     if (n_ptr) vm_write64(n_ptr, n);
+     ctx->gpr[3] = CELL_OK;
+ }

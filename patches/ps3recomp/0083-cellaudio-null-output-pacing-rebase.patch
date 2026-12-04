@@ -1,0 +1,36 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] cellAudio: keep the null output's pacing sum small on long
+ runs
+
+Upstream: not yet submitted; written to be upstreamed (generic, no title names
+in the code paths); folds into the null-output patch (0082) when submitted
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0082)
+
+What:
+- The null output (0082) computes each block's due time as
+  base + blocks * 256 * 1e9 / 48000. The product overflows u64 after about
+  7.2e7 blocks (about 106 hours of one process). 375 blocks are exactly 2 s,
+  so every 375 blocks the base moves on 2 s and the count starts again: the
+  due times are unchanged and the product stays below 1e14.
+
+Test: tools/test_audio_null_output.py measures the rate over 2 s, which spans
+one rebase (375 blocks): 187.5 blocks a second within 3%, as before.
+
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -697,6 +697,14 @@
+                 base_ns = now - blocks * CELL_AUDIO_BLOCK_SAMPLES * 1000000000ULL /
+                                 CELL_AUDIO_SAMPLE_RATE;
+             blocks++;
++            /* 375 blocks are exactly 2 s (375 * 256 / 48000): move the base
++             * on by that much and start counting again, so the product above
++             * stays small however long the process runs (it would overflow
++             * u64 after about 7.2e7 blocks, some 106 hours). */
++            if (blocks == 375) {
++                base_ns += 2000000000ULL;
++                blocks = 0;
++            }
+             audio_mix_one_block();
+             audio_notify_event_queues();
+         }

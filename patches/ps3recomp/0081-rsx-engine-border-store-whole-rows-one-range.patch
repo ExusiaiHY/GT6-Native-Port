@@ -1,0 +1,127 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] rsx engine: a border read stores whole surface rows and
+ records one row range per redraw
+
+Upstream: not yet submitted; written to be upstreamed (generic, no title names
+in the code paths)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0080)
+
+What (third re-review of 0080, S-1):
+- 0080 recorded the bytes stored as one span [lo, hi) from the surface's
+  offset and took the union of every store in one redraw. Two border textures
+  with a gap between them made the span cover the gap, so a third texture in
+  the gap counted as already stored ('clean') and read stale guest memory.
+- The store also copied each row only from the texture's column to the row's
+  end, while the span covered the columns before it on every later row, so a
+  texture at a lower column inside those rows was 'clean' with its bytes never
+  stored.
+- The store now copies whole surface rows (from the row's start), and the
+  record is a row range [row_lo, row_hi). A store that overlaps or touches the
+  recorded rows extends them (the union is then exactly the rows stored); any
+  other store replaces them, so the worst case is a second store, never a
+  missed one. A texture whose start lies in the pitch padding past the
+  surface's width is refused before any GPU wait (as 0080 refused it after).
+
+Test: tools/test_color_feedback_engine.py (128 checks): two border textures
+with a gap store their own rows; a third between them is stored (3 stores,
+none clean) and its guest bytes are written; a texture at column 64 stores
+whole rows, and one at a lower column in those rows is clean with its bytes
+stored. The new checks fail 4 of 5 on 0080.
+---
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 9c0b0e4..6174c98 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -121,7 +121,7 @@ typedef struct {
+     u64 guest_tag;          /* sampled guest words when last in step (D85)   */
+     int guest_tagged;       /* guest_tag holds a sample                      */
+     u64 b_serial;           /* color_serial when a border read last stored   */
+-    u32 b_lo, b_hi;         /* the byte range (from offset) stored then      */
++    u32 b_lo, b_hi;         /* the whole rows [b_lo, b_hi) stored then       */
+     u32 put_seen;           /* its display buffer's SPU PUT count then       */
+ } eng_surface;
+ 
+@@ -3219,26 +3219,41 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+                 const u32 pitch = bs->pitch;
+                 const u32 span = eng_texture_span(layout_fmt, t.width, t.height, t.mipmaps, t.pitch,
+                                                   (int)t.cubemap);
+-                const u32 lo = t.offset - bs->offset, hi = lo + span;
++                /* Whole surface rows: the store copies every row from its start
++                 * and the record is a row range, so a texture beside or between
++                 * earlier ones is never taken as stored (D117). */
++                const u32 lo = t.offset - bs->offset;
++                const u32 bpp = eng_transfer_bpp(bs->fmt);
++                const u32 row_lo = pitch ? lo / pitch : 0;
++                u32 row_hi = pitch ? (lo + span + pitch - 1u) / pitch : 0;
++                if (row_hi > bs->h) row_hi = bs->h;
+                 if (!bs->color_serial || g.frames - bs->write_frame > ENG_REGION_RECENT_FRAMES ||
+-                    !bs->guest_dirty || !pitch || !span) {
++                    !bs->guest_dirty || !pitch || !span || !bpp || lo % pitch >= bs->w * bpp ||
++                    row_lo >= row_hi) {
+                     g.reads_b_refused++;
+                     src = -1;
+-                } else if (bs->b_serial == bs->color_serial && lo >= bs->b_lo && hi <= bs->b_hi) {
++                } else if (bs->b_serial == bs->color_serial && row_lo >= bs->b_lo && row_hi <= bs->b_hi) {
+                     /* These rows were stored since the surface was last drawn: guest
+-                     * memory already holds them (D116). */
++                     * memory already holds them (D116, D117). */
+                     g.reads_b_clean++;
+                 } else {
+-                    const u32 rows = (span + pitch - 1u) / pitch;
+-                    const u32 bytes = eng_guest_read_slot((u32)src, t.location, t.offset, pitch,
++                    const u32 rows = row_hi - row_lo;
++                    const u32 row_off = bs->offset + row_lo * pitch;
++                    const u32 bytes = eng_guest_read_slot((u32)src, t.location, row_off, pitch,
+                                                           pitch / 4u, rows);
+                     if (!bytes) {
+                         g.reads_b_refused++;   /* no transfer layout (R32F, FP32) */
+                         src = -1;
+                     } else {
+-                        eng_textures_touch(t.location, t.offset, rows * pitch);
+-                        if (bs->b_serial != bs->color_serial) { bs->b_lo = lo; bs->b_hi = hi; }
+-                        else { if (lo < bs->b_lo) bs->b_lo = lo; if (hi > bs->b_hi) bs->b_hi = hi; }
++                        eng_textures_touch(t.location, row_off, rows * pitch);
++                        /* One row range per redraw: a store that overlaps or touches the
++                         * recorded rows extends them (the union is then exactly the
++                         * rows stored); any other replaces them, so the worst case is
++                         * a second store, never a missed one (D117). */
++                        if (bs->b_serial == bs->color_serial && row_lo <= bs->b_hi && row_hi >= bs->b_lo) {
++                            if (row_lo < bs->b_lo) bs->b_lo = row_lo;
++                            if (row_hi > bs->b_hi) bs->b_hi = row_hi;
++                        } else { bs->b_lo = row_lo; bs->b_hi = row_hi; }
+                         bs->b_serial = bs->color_serial;
+                         g.reads_b_stored++;
+                         g.reads_b_bytes += bytes;
+diff --git a/libs/video/tests/test_color_feedback_engine.c b/libs/video/tests/test_color_feedback_engine.c
+index ddfc52a..ef688a1 100644
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -189,6 +189,27 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+   T(g.reads_b_stored==2,"a redraw of the surface stores again at the next bind");
+   m(M_TEX_UNIT+0x00,0x40000);m(M_TEX_UNIT+4,1|(2<<4)|(0x85<<8)|(1<<16));m(M_TEX_UNIT+0x18,(16<<16)|16);m(0x1840,0);draw_triangle();
+   T(s_bind_src[0]=='B'&&g.reads_b_stored==3&&tex_layout_flag(0x40000)==1,"a swizzled border texture at a fresh surface's address is stored and read (B)");down();}
++ /* D117 (re-review S-1): the stored record is whole rows, one range per redraw. Two border
++  * textures with a gap between them, then a third in the gap, store three times (the record
++  * is not their union); a texture at a lower column inside an earlier one's rows finds its
++  * bytes stored, because whole rows are. GUARD marks guest bytes no store has written. */
++#define GUARD 0x5Cu
++#define GB(row,col) vm_base[GUEST_LOCAL_EA+0x40000u+(row)*1024u+(col)*4u]
++#define BTEX(off,w,h) do{m(M_TEX_UNIT+0x00,(off));m(M_TEX_UNIT+4,1|(2<<4)|(0xA5<<8)|(1<<16));m(M_TEX_UNIT+0x18,((w)<<16)|(h));m(0x1840,1024);draw_triangle();}while(0)
++ {up();draw_triangle();m(M_COLOR_A_OFFSET,0x90000);draw_triangle();memset(vm_base+GUEST_LOCAL_EA+0x40000u,GUARD,256u*1024u);
++  BTEX(0x40000,64,32);BTEX(0x40000+60*1024,64,32);
++  T(g.reads_b_stored==2&&GB(0,0)!=GUARD&&GB(60,0)!=GUARD&&GB(45,0)==GUARD,"two border textures with a gap store their own rows");
++  BTEX(0x40000+40*1024,8,8);
++  T(g.reads_b_stored==3&&g.reads_b_clean==0&&s_bind_src[0]=='B'&&GB(45,0)!=GUARD&&GB(45,9)!=GUARD,"a third between them is stored, not taken as already stored");
++  BTEX(0x40000+40*1024,8,8);T(g.reads_b_stored==3&&g.reads_b_clean==1,"binding it again stores nothing");down();}
++ {up();draw_triangle();m(M_COLOR_A_OFFSET,0x90000);draw_triangle();memset(vm_base+GUEST_LOCAL_EA+0x40000u,GUARD,256u*1024u);
++  BTEX(0x40000+64*4,64,32);
++  T(g.reads_b_stored==1&&GB(10,0)!=GUARD&&GB(10,255)!=GUARD,"a border texture at column 64 stores whole surface rows");
++  BTEX(0x40000+10*1024,8,8);
++  T(g.reads_b_stored==1&&g.reads_b_clean==1&&s_bind_src[0]=='B'&&GB(12,0)!=GUARD&&GB(12,9)!=GUARD,"a texture at a lower column in those rows is clean and its bytes are stored");down();}
++#undef BTEX
++#undef GB
++#undef GUARD
+  {up();m(M_SURFACE_FORMAT,0x14D);draw_triangle();u32 tr[4];eng_current_target_set(tr);const int r32=g.surfaces[tr[0]].fmt==RSX_BE_FMT_R32F;m(M_COLOR_A_OFFSET,0x90000);m(M_SURFACE_FORMAT,0x148);draw_triangle();
+   m(M_TEX_UNIT+0x00,0x40000);m(M_TEX_UNIT+4,1|(2<<4)|(0xBC<<8)|(1<<16));m(M_TEX_UNIT+0x18,(16<<16)|16);m(0x1840,1024);draw_triangle();
+   T(r32&&s_bind_src[0]=='G'&&g.reads_b_stored==0&&g.reads_b_refused==1,"a border texture over an R32F surface is not stored and reads guest memory (G)");down();}

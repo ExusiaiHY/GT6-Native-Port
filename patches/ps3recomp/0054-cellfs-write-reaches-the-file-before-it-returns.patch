@@ -1,0 +1,62 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] cellFs: cellFsWrite hands its bytes to the host file before it
+ returns
+
+Upstream: not yet submitted; written to be upstreamed (generic)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0053)
+
+What: cellFsWrite wrote into the fd's stdio buffer and returned, so the
+bytes stayed in this process until the buffer filled, a seek, a fsync or
+the close. lv2's write returns once the file system has them: another
+reader sees them at once, and a process that is killed or crashes keeps
+everything it was told was written. Here a killed or crashed process lost
+whatever was still buffered, and another reader of the file did not see
+it. cellFsWrite now flushes after the write, as cellFsWriteWithOffset
+already did. Found while chasing GT6's second-boot database rebuild; not
+its cause (GT6 writes that database with cellFsWriteWithOffset).
+Reference: the SDK's cellFsWrite contract (the call completes the write).
+Tests: runtime/ppu/tests/test_fs_imports.cpp (tools/test_ppu_fs_imports.py):
+a cellFsWrite on an open fd is read back through a separate host fd before
+the close.
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+index fcac840..3bc6488 100644
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -756,6 +756,11 @@ static void cellFsWrite(ppu_context* ctx)
+     fs_prefault(buf, nbytes);   /* kernel READS the buffer; same reserved-page trap */
+     fs_set_dir(fd, f, 2);
+     size_t n = fwrite(vm_base + buf, 1, (size_t)nbytes, f);
++    /* lv2's write returns once the file system has the bytes; a stdio buffer would keep them
++     * in this process, where a crash or a kill loses what the title already counts as
++     * written (and another reader of the file does not see it). Hand them over now, as
++     * cellFsWriteWithOffset does. */
++    fflush(f);
+     /* DIAGNOSTIC (PS3_FSLOG_BT=1): dump the guest back-chain when the game logs the
+      * render-config failure, to locate setScreenRenderTargetInternal & the config obj. */
+     if (getenv("PS3_FSLOG_BT") && buf && nbytes > 0 && nbytes < 4096 && vm_base) {
+diff --git a/runtime/ppu/tests/test_fs_imports.cpp b/runtime/ppu/tests/test_fs_imports.cpp
+index 3c35faa..c71a32e 100644
+--- a/runtime/ppu/tests/test_fs_imports.cpp
++++ b/runtime/ppu/tests/test_fs_imports.cpp
+@@ -129,6 +129,20 @@ int main()
+             r = trunc(o.second, 100);
+             const bool cut = stat(p, &st) == 0 && st.st_size == 100;
+             CHECK(r == 0 && cut, "ftruncate cuts it to 100 bytes (0x%08X)", r);
++            /* lv2's write has handed the bytes to the file system when it returns: another
++             * reader sees them with the fd still open, and a process killed now keeps them. */
++            if (auto wr = find(ps3_compute_nid("cellFsWrite"))) {
++                memcpy(mem + 0x500, "LIVE", 4); memset(mem + 0x600, 0xEE, 8);
++                memset(&ctx, 0, sizeof ctx);
++                ctx.gpr[3] = o.second; ctx.gpr[4] = 0x500; ctx.gpr[5] = 4; ctx.gpr[6] = 0x600; wr(&ctx);
++                r = (uint32_t)ctx.gpr[3];
++                char got[5] = {0};
++                const int hf = open(p, O_RDONLY);
++                const bool seen = hf >= 0 && read(hf, got, 4) == 4 && memcmp(got, "LIVE", 4) == 0;
++                if (hf >= 0) close(hf);
++                CHECK(r == 0 && rd64(0x600) == 4 && seen,
++                      "cellFsWrite reaches the host file before close (0x%08X, read back '%s')", r, got);
++            } else CHECK(false, "cellFsWrite: handler registered");
+             memset(&ctx, 0, sizeof ctx); ctx.gpr[3] = o.second; cl(&ctx);
+             r = trunc(o.second, 0);
+             CHECK(r == 0x8001002Au, "ftruncate of a closed fd is EBADF (0x%08X)", r);

@@ -1,0 +1,578 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] RSX: one colour surface per format at an address; alpha to
+ one on every output; the remaining silent drops counted or logged
+
+Upstream: not yet submitted; written to be upstreamed (generic)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0065)
+
+What: (0) the draw engine kept one colour surface per address: a target
+bound at an address in another format replaced the surface there, with
+what it held, and started at write serial 0. Gran Turismo 6's post chain
+draws its scratch 0x022C0000 (pitch 8192) as RGBA8 and as FP16 by turns
+within one pass and reads each format's tiles back in that format; every
+switch lost the other format's tiles, and a read right after a switch
+went to the depth the shadow-map copy had left at that address (its zeta,
+written earlier in the frame, was newer than the new surface's serial 0),
+so the drive's picture under the HUD was black. Now each format at an
+address has a surface of its own (eng_surface_get); a texture read takes
+the surface of the format it reads as is, else the one written last
+(eng_surface_for_texture); a depth target there is read only when it is
+newer than every colour write at the address; transfers into and out of
+guest memory and reads inside a surface take the surface written last at
+a base. Surfaces made beside another format's are counted on the 600-
+present drop line ("shared surfaces"). What one format's draws overwrite
+in another's memory is not seen by a read in the other format.
+(1) alpha to one (bit 8 of SET_ANTI_ALIASING_CONTROL) sets the alpha of
+every colour output the program declares, not only target 0's;
+PS3RECOMP_ENG_ALPHA_TO_ONE=0 turns it off for an A/B.
+(2) silent paths: a draw dropped for host memory (indices, fragment
+constants) is counted as reason "memory"; the Metal backend logs once
+when its object, view or sampler table is full (the sampler fallback
+draws with the default sampler) and when a staging arena cannot be
+allocated (the draw is counted with the record-cap drops); the "index run
+not mapped" note is written only when an index cannot be read, not
+before the index-by-index read that usually succeeds.
+(3) the Metal backend logs the device's allocated size and the process's
+physical footprint every 600 presents.
+Tests: test_color_feedback_engine.c (per-format surfaces, the reads, the
+depth rule, transfers), test_fp_decompiler.c (alpha to one on t0 and t1),
+test_shadow_metadata.c (comparison fetches pass .xyz; only TXPBEM
+divides by w).
+Reference: RPCS3's behaviour only, no code. Its surface cache also keeps
+one colour surface per address, but on a format change it has the new
+surface inherit the old one's memory by a typeless copy; this patch keeps
+both instead, which loses nothing GT6 reads back in the same format but
+does not reinterpret one format's bytes as another (BACKLOG). Its alpha to
+one is the host's multisample state (GL_SAMPLE_ALPHA_TO_ONE, Vulkan
+alphaToOneEnable), which has no effect on a single-sample target; the
+port's program rewrite applies it there too (D92).
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index d30fb6b..512be88 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -45,7 +45,9 @@ extern u32 ppu_vm_size;
+ #define ENG_MAX_VTEXTURES  64
+ /* Gran Turismo 6 builds about 4,100 pipelines by its player page and more in
+  * its drive (D93); at 8192 (and the Metal backend's 4096) every later program
+- * was dropped. The index stores slot + 1 in a u16, so 32768 is the ceiling. */
++ * was dropped. The index stores slot + 1 in a u16 (up to 65535) and is kept
++ * at twice the table, so with a u16 index of 65536 entries 32768 is the
++ * largest table (batch 6 review M-6). */
+ #define ENG_MAX_PIPELINES  32768
+ #define ENG_PIPELINE_INDEX 65536u        /* open-addressed key index, 2x the table */
+ #define ENG_VP_MEMO        8
+@@ -219,6 +221,7 @@ static struct {
+      * already holds what it drew (in_step), or the copy failed. */
+     u64 reads_s, reads_i, reads_i_stale, reads_i_in_step, reads_i_failed;
+     u64 reads_cube;         /* cube maps made of six colour surfaces (C)  */
++    u64 surfaces_shared;    /* surfaces made beside another format's (D94) */
+     u64 write_serial;       /* orders colour and depth writes to one address */
+ 
+     /* staging: decoded texture levels, the constant blocks, the index list */
+@@ -381,7 +384,14 @@ void rsx_draw_engine_decode_render_state(const rsx_dispatch* rsx,
+     rs->bs_zpass     = rsx_dsp_reg(rsx, M_BACK_STENCIL_OP_ZPASS);
+     rs->depth_bounds_test = rsx_dsp_reg(rsx, M_DEPTH_BOUNDS_ENABLE) & 1;
+     rs->alpha_to_coverage = (rsx_dsp_reg(rsx, M_AA_CONTROL) >> 4) & 1;
+-    rs->alpha_to_one      = (rsx_dsp_reg(rsx, M_AA_CONTROL) >> 8) & 1;
++    /* Alpha to one is applied with antialiasing off too (bit 0 clear), as
++     * alpha to coverage is (D88, D92): GT6 sets 0xFFFF0110 on single-sample
++     * targets and the alpha it writes is its colour scale. That the RSX does
++     * so with bit 0 clear is not verified; PS3RECOMP_ENG_ALPHA_TO_ONE=0 turns
++     * it off for an A/B (batch 6 review I-1). */
++    static int a2one = -1;
++    if (a2one < 0) { const char* e = getenv("PS3RECOMP_ENG_ALPHA_TO_ONE"); a2one = !(e && *e && atoi(e) == 0); }
++    rs->alpha_to_one      = a2one ? (rsx_dsp_reg(rsx, M_AA_CONTROL) >> 8) & 1 : 0;
+ }
+ 
+ u64 rsx_draw_engine_hash_render_state(const rsx_be_render_state* rs, u64 hash)
+@@ -672,7 +682,20 @@ static u32 eng_oldest_slot(const char* what, const u32* last_use, size_t stride,
+  * Only on the same sample grid, though: an antialiased target is stored at
+  * sample resolution, so the same memory declared without antialiasing is a
+  * different layout, and drawing it into the larger target would squeeze the
+- * frame into its left part. */
++ * frame into its left part.
++ *
++ * One surface per format at an address, not one per address (D94): a target
++ * bound at an address in another format gets a surface of its own beside the
++ * one already there, which keeps what it holds. Gran Turismo 6's post chain
++ * draws its scratch 0x022C0000 (pitch 8192) as RGBA8 and as FP16 by turns in
++ * one pass, and reads each format's tiles back in that format; replacing the
++ * surface at each switch lost the other format's tiles, and with the new
++ * surface's write serial at 0 a read went to the shadow copy's depth at that
++ * address instead (pass-dump source g), so the picture under the HUD was
++ * black. A read takes the surface of its own format, else the one written
++ * last (eng_surface_for_texture); a transfer or a flip takes the one written
++ * last. What one format's draws overwrite in another's memory is not seen by
++ * a read in the other format (BACKLOG). */
+ /* The location of the private colour targets of depth-only passes
+  * (eng_current_target_set): not RSX_LOCATION_LOCAL or _MAIN, so no texture,
+  * transfer, flip or guest-memory store ever matches one. */
+@@ -685,11 +708,13 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
+     if (!want_h) want_h = g.height;
+ 
+     u32 slot = ENG_MAX_SURFACES;
++    int other_format = 0;
+     for (u32 i = 0; i < g.n_surfaces; i++)
+         if (g.surfaces[i].location == location && g.surfaces[i].offset == offset) {
+             const eng_surface* s = &g.surfaces[i];
+-            if (s->fmt == want_fmt &&
+-                ((s->w == want_w && s->h == want_h) ||
++            /* Another format's surface at this address stays as it is (D94). */
++            if (s->fmt != want_fmt) { if (s->handle) other_format = 1; continue; }
++            if (((s->w == want_w && s->h == want_h) ||
+                  (pitch && s->pitch == pitch && s->aa_grid == aa_grid &&
+                   s->w >= want_w && s->h >= want_h))) {
+                 g.surfaces[i].last_use = g.frames;
+@@ -710,6 +735,7 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
+         return slot < ENG_MAX_SURFACES ? slot : ENG_INVALID;
+     }
+     int evicted = 0;
++    const int beside = other_format && slot == ENG_MAX_SURFACES;
+     if (slot == ENG_MAX_SURFACES) {
+         if (g.n_surfaces < ENG_MAX_SURFACES) {
+             slot = g.n_surfaces;
+@@ -741,6 +767,14 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
+     s->guest_tagged = 0;
+     s->last_use = g.frames;
+     if (slot == g.n_surfaces) g.n_surfaces++;
++    if (beside) {
++        g.surfaces_shared++;
++        static u32 logs = 0;
++        if (PS3_LOG_FIRST(logs, 8))
++            fprintf(stderr, "[rsx engine] surface %u:0x%08X %ux%u fmt %d made beside another"
++                            " format's surface at that address (D94)\n",
++                    location, offset, want_w, want_h, (int)want_fmt);
++    }
+     { static u32 logs = 0; if (PS3_LOG_FIRST(logs, 16))
+         fprintf(stderr, "[rsx engine] surface %u:0x%08X %ux%u fmt %d%s\n",
+                 location, offset, want_w, want_h, (int)want_fmt,
+@@ -843,6 +877,36 @@ static u32 eng_transfer_bpp(rsx_be_format fmt)
+     }
+ }
+ 
++/* The colour surface at exactly (location, offset) that a texture of format
++ * `tex_format` reads (D94): of several there (one per format), the one whose
++ * format the texture reads as is (A8R8G8B8 an RGBA8 surface, W16Z16Y16X16
++ * FP16 an FP16 one, and so on), written last; with none of those, the one
++ * written last. *newest gets the latest colour write at the address over all
++ * of them, which a depth target there must be newer than to be read instead.
++ * ENG_INVALID when no colour surface is there. */
++static u32 eng_surface_for_texture(u32 location, u32 offset, u32 tex_format, u64* newest)
++{
++    rsx_be_format want = RSX_BE_FMT_NONE;
++    switch (tex_format & 0x9fu) {
++    case 0x85u: want = RSX_BE_FMT_R8G8B8A8; break;
++    case 0x9au: want = RSX_BE_FMT_R16G16B16A16F; break;
++    case 0x9bu: want = RSX_BE_FMT_R32G32B32A32F; break;
++    case 0x9cu: want = RSX_BE_FMT_R32F; break;
++    default: break;
++    }
++    u32 same = ENG_INVALID, any = ENG_INVALID;
++    *newest = 0;
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        const eng_surface* s = &g.surfaces[i];
++        if (!s->handle || s->location != location || s->offset != offset) continue;
++        if (s->color_serial > *newest) *newest = s->color_serial;
++        if (any == ENG_INVALID || s->color_serial > g.surfaces[any].color_serial) any = i;
++        if (s->fmt == want &&
++            (same == ENG_INVALID || s->color_serial > g.surfaces[same].color_serial)) same = i;
++    }
++    return same != ENG_INVALID ? same : any;
++}
++
+ /* The surface holding guest bytes [offset, offset + pitch * h), with the byte
+  * position of `offset` inside its row (*xb) and its row (*y). Only a surface
+  * laid out with the transfer's own pitch qualifies: another pitch puts the
+@@ -861,7 +925,11 @@ static u32 eng_surface_at(u32 location, u32 offset, u32 pitch, u32* xb, u32* y)
+         if (!bpp || s->pitch != pitch) continue;
+         const u32 d = offset - s->offset;
+         if (d / pitch >= s->h || d % pitch >= s->w * bpp) continue;
+-        if (best != ENG_INVALID && g.surfaces[best].offset > s->offset) continue;
++        /* Of two at one base (one per format, D94), the one written last. */
++        if (best != ENG_INVALID && (g.surfaces[best].offset > s->offset ||
++                                    (g.surfaces[best].offset == s->offset &&
++                                     g.surfaces[best].color_serial > s->color_serial)))
++            continue;
+         best = i;
+         *xb = d % pitch;
+         *y = d / pitch;
+@@ -2273,7 +2341,10 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+             fi = -1;
+         }
+         /* Alpha to one (bit 8, D92): the alpha the coverage step read is then
+-         * written as 1, as the hardware does after its coverage. */
++         * written as 1 in every colour output, as the host APIs' alpha-to-one
++         * state does after the coverage (GL's SAMPLE_ALPHA_TO_ONE, Metal's
++         * alphaToOneEnabled); those take effect on multisample targets only,
++         * and this applies it on single-sample ones too (decode above). */
+         if (fi > 0 && rs->alpha_to_one &&
+             rsx_fp_apply_alpha_to_one(s_ps_hlsl, sizeof s_ps_hlsl) < 0) {
+             static u32 logs = 0;
+@@ -2518,11 +2589,18 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
+                     dc.fetch_ok = 0;
+                 continue;
+             }
+-            dc_fetch_fail_note("index run not mapped (read index by index)", ia_loc, ia.offset, first, count);
++            /* Not mapped as one run: read index by index, which usually
++             * succeeds (an index array across a mapping boundary); only an
++             * index that cannot be read drops the draw, and only that is
++             * noted (batch 6 review M-2). */
+             for (u32 i = 0; i < count && dc.fetch_ok; i++) {
+                 const u8* p = run ? run + (size_t)i * esz
+                     : eng_guest_ptr(NULL, ia_loc, ia.offset + (first + i) * esz, esz);
+-                if (!p) { dc.fetch_ok = 0; break; }
++                if (!p) {
++                    dc_fetch_fail_note("index not mapped", ia_loc, ia.offset, first + i, count - i);
++                    dc.fetch_ok = 0;
++                    break;
++                }
+                 const u32 index = ia.is_u32
+                     ? (((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3])
+                     : (u32)((p[0] << 8) | p[1]);
+@@ -2747,7 +2825,9 @@ static int eng_surface_containing(const rsx_dsp_texture* t, u32* x, u32* y)
+         const u32 d = t->offset - s->offset, row = d / s->pitch, col = d % s->pitch;
+         if (col % bpp || col + t->width * bpp > s->pitch || col / bpp + t->width > s->w ||
+             row + t->height > s->h) continue;
+-        if (best >= 0 && g.surfaces[best].offset > s->offset) continue;
++        if (best >= 0 && (g.surfaces[best].offset > s->offset ||
++                          (g.surfaces[best].offset == s->offset &&
++                           g.surfaces[best].color_serial > s->color_serial))) continue;
+         best = (int)i;
+         *x = col / bpp;
+         *y = row;
+@@ -2864,18 +2944,19 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+         const int compressed = base_fmt == RSX_TEX_FMT_DXT1 ||
+                                base_fmt == RSX_TEX_FMT_DXT23 ||
+                                base_fmt == RSX_TEX_FMT_DXT45;
+-        for (u32 i = 0; i < g.n_surfaces && !compressed; i++) {
+-            if (!g.surfaces[i].handle || g.surfaces[i].location != t.location ||
+-                g.surfaces[i].offset != t.offset)
+-                continue;
+-            surface_at = (int)i;
+-            g.surfaces[i].last_use = g.frames;
++        /* Of the colour surfaces at the address (one per format, D94), the
++         * one this texture's format reads. */
++        u64 colour_serial = 0;
++        const u32 at = compressed ? ENG_INVALID
++                                  : eng_surface_for_texture(t.location, t.offset, t.format,
++                                                            &colour_serial);
++        if (at != ENG_INVALID) {
++            surface_at = (int)at;
++            g.surfaces[at].last_use = g.frames;
+             /* A current attachment requires an ordered immutable copy; it
+              * cannot be sampled directly while the host pass writes it. */
+-            for (u32 k = 0; k < n_targets; k++) if (target_slots[k] == i) own = 1;
+-            if (own) break;
+-            sampled = (int)i;
+-            break;
++            for (u32 k = 0; k < n_targets; k++) if (target_slots[k] == at) own = 1;
++            if (!own) sampled = (int)at;
+         }
+         /* The depth at this address, when it was written after any colour
+          * there: a depth-only pass names its zeta as a colour target too. */
+@@ -2884,7 +2965,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+             const eng_zdepth* z = &g.zdepths[i];
+             if (z->location != t.location || z->offset != t.offset || !z->depth_serial)
+                 continue;
+-            if (surface_at < 0 || z->depth_serial > g.surfaces[surface_at].color_serial) {
++            if (surface_at < 0 || z->depth_serial > colour_serial) {
+                 zsrc = (int)i;
+                 g.zdepths[i].last_use = g.frames;
+             }
+@@ -3439,13 +3520,11 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
+          * of its last write: the newer one is what the binding sampled. */
+         char src[48] = "G";
+         size_t sl = 0;
+-        for (u32 i = 0; i < g.n_surfaces; i++)
+-            if (g.surfaces[i].handle && g.surfaces[i].location == t.location &&
+-                g.surfaces[i].offset == t.offset) {
+-                sl = (size_t)snprintf(src, sizeof src, "S%u@%llu", i,
+-                                      (unsigned long long)g.surfaces[i].color_serial);
+-                break;
+-            }
++        u64 newest = 0;
++        const u32 si = eng_surface_for_texture(t.location, t.offset, t.format, &newest);
++        if (si != ENG_INVALID)
++            sl = (size_t)snprintf(src, sizeof src, "S%u@%llu", si,
++                                  (unsigned long long)g.surfaces[si].color_serial);
+         for (u32 i = 0; i < g.n_zdepths; i++)
+             if (g.zdepths[i].location == t.location && g.zdepths[i].offset == t.offset) {
+                 snprintf(src + sl, sizeof src - sl, "%sZ%u@%llu", sl ? "," : "", i,
+@@ -3561,9 +3640,9 @@ static void eng_log_rect_clear(const char* what, const u32 rc[4], u32 w, u32 h)
+  * visible; a draw that failed its vertex fetch or whose program did not
+  * translate vanished, though draw_stats still counted it. */
+ enum { ENG_DROP_FETCH, ENG_DROP_MIXED, ENG_DROP_TOPOLOGY, ENG_DROP_EMPTY,
+-       ENG_DROP_TARGET, ENG_DROP_PIPELINE, ENG_DROP_TEXTURE, ENG_DROP_N };
++       ENG_DROP_TARGET, ENG_DROP_PIPELINE, ENG_DROP_TEXTURE, ENG_DROP_MEMORY, ENG_DROP_N };
+ static const char* const s_drop_name[ENG_DROP_N] = {
+-    "fetch", "mixed", "topology", "empty", "target", "pipeline", "texture" };
++    "fetch", "mixed", "topology", "empty", "target", "pipeline", "texture", "memory" };
+ static unsigned long long s_drops[ENG_DROP_N];
+ 
+ static void eng_drop(u32 why)
+@@ -3675,7 +3754,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
+                                                     vsamplers);
+ 
+     if (indexed) {
+-        if (!dc_reserve_indices(n_draw)) return;
++        if (!dc_reserve_indices(n_draw)) { eng_drop(ENG_DROP_MEMORY); return; }
+         rsx_draw_engine_write_topology_indices(
+             prim, dc.n_source_refs, dc.cuts, dc.n_cuts,
+             dc.refs_remapped ? dc.ref_remap.occurrence_to_unique : NULL,
+@@ -3709,7 +3788,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     const u32 fp_bytes = (nslots + 1u) * 16u;
+     if (g.fp_cb_cap < fp_bytes) {
+         u8* n = (u8*)realloc(g.fp_cb, fp_bytes);
+-        if (!n) return;
++        if (!n) { eng_drop(ENG_DROP_MEMORY); return; }
+         g.fp_cb = n;
+         g.fp_cb_cap = fp_bytes;
+     }
+@@ -3971,10 +4050,11 @@ static void eng_surface_reads_log(void)
+             (unsigned long long)g.reads_i_failed, (unsigned long long)g.reads_cube);
+     fprintf(stderr, "[rsx engine] draws dropped after %u frames: fetch %llu mixed %llu"
+                     " topology %llu empty %llu target %llu pipeline %llu texture %llu,"
+-                    " pipelines %u\n",
++                    " pipelines %u, memory %llu, shared surfaces %llu\n",
+             g.frames, s_drops[ENG_DROP_FETCH], s_drops[ENG_DROP_MIXED],
+             s_drops[ENG_DROP_TOPOLOGY], s_drops[ENG_DROP_EMPTY], s_drops[ENG_DROP_TARGET],
+-            s_drops[ENG_DROP_PIPELINE], s_drops[ENG_DROP_TEXTURE], g.n_pipelines);
++            s_drops[ENG_DROP_PIPELINE], s_drops[ENG_DROP_TEXTURE], g.n_pipelines,
++            s_drops[ENG_DROP_MEMORY], (unsigned long long)g.surfaces_shared);
+ }
+ 
+ static void eng_present(u32 buffer_id)
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index 47df00d..428a67a 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -406,8 +406,9 @@ void rsx_draw_engine_frame_counts(u32* draws, u32* clears);
+ 
+ /* Guest draws dropped before the backend, by reason, since start (D93): vertex
+  * fetch, mixed geometry sources, topology, nothing to draw, no target, a
+- * pipeline that did not build, a texture that could not be bound. */
+-#define RSX_ENGINE_DROP_REASONS 7
++ * pipeline that did not build, a texture that could not be bound, and (batch 6
++ * review M-3) host memory for the draw's indices or constants not allocated. */
++#define RSX_ENGINE_DROP_REASONS 8
+ void rsx_draw_engine_drop_counts(unsigned long long out[RSX_ENGINE_DROP_REASONS]);
+ 
+ /* --- test hooks ---------------------------------------------------------- */
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index bd2a763..bde8311 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -1662,12 +1662,29 @@ int rsx_fp_apply_alpha_to_one(char* hlsl, u32 out_size)
+     memcpy(output, expression, (size_t)(terminator - expression));
+     output[terminator - expression] = '\0';
+     const int mrt = fp_returns_struct(hlsl);
+-    char suffix[256];
++    /* Every colour output's alpha, as the host APIs' alpha-to-one state sets
++     * it (batch 6 review M-5), not only target 0's: each SV_TARGETn member
++     * the program's output struct declares. */
++    char sets[160] = "";
++    if (mrt) {
++        size_t at = 0;
++        for (u32 t = 0; t < 4; t++) {
++            char member[32];
++            snprintf(member, sizeof member, " t%u : SV_TARGET%u;", t, t);
++            if (!strstr(hlsl, member)) continue;
++            at += (size_t)snprintf(sets + at, sizeof sets - at,
++                                   "    _rsx_a2one_out.t%u.a = 1.0;\n", t);
++        }
++        if (!at) return -1;
++    } else {
++        snprintf(sets, sizeof sets, "    _rsx_a2one_out.a = 1.0;\n");
++    }
++    char suffix[384];
+     const int n = snprintf(suffix, sizeof(suffix),
+         "    %s _rsx_a2one_out = %s;\n"
+-        "    _rsx_a2one_out%s.a = 1.0;\n"
++        "%s"
+         "    return _rsx_a2one_out;\n}\n",
+-        mrt ? "PSOutput" : "float4", output, mrt ? ".t0" : "");
++        mrt ? "PSOutput" : "float4", output, sets);
+     if (n < 0 || (u32)n >= sizeof(suffix))
+         return -1;
+     const size_t prefix = (size_t)(marker - hlsl);
+diff --git a/libs/video/rsx_metal_backend.m b/libs/video/rsx_metal_backend.m
+index 09852a6..a01b13c 100644
+--- a/libs/video/rsx_metal_backend.m
++++ b/libs/video/rsx_metal_backend.m
+@@ -2830,7 +2830,15 @@ static u32 eng_obj_add(id<MTLTexture> t)
+     if (s_eng_obj_free_count) {
+         slot = s_eng_obj_free[--s_eng_obj_free_count];
+     } else {
+-        if (s_eng_obj_count >= ENG_MAX_OBJECTS) return 0;
++        if (s_eng_obj_count >= ENG_MAX_OBJECTS) {
++            /* Not silent (batch 6 review M-3): the caller's draw ends as an
++             * engine texture drop, and this names why. */
++            static u32 logs = 0;
++            if (PS3_LOG_FIRST(logs, 1))
++                fprintf(stderr, "[metal] object table full (%u): textures and surfaces"
++                                " fail from here\n", (unsigned)ENG_MAX_OBJECTS);
++            return 0;
++        }
+         slot = s_eng_obj_count++;
+     }
+     s_eng_obj[slot] = t;
+@@ -2953,7 +2961,13 @@ static int eng_stage_reserve(u32 bytes, u32* out_off)
+          * minute, until the Mac ran out of memory. */
+         @autoreleasepool {
+             id<MTLBuffer> n = eng_stage_buffer_acquire(cap);
+-            if (!n) return 0;
++            if (!n) {
++                static u32 logs = 0;
++                if (PS3_LOG_FIRST(logs, 4))
++                    fprintf(stderr, "[metal] staging arena of %u bytes not allocated:"
++                                    " a draw or upload is lost\n", cap);
++                return 0;
++            }
+             if (s_eng_stage_used) memcpy([n contents], s_eng_stage, s_eng_stage_used);
+             eng_stage_buffer_release(s_eng_stage_buf);   /* never committed */
+             s_eng_stage_buf = n;
+@@ -3157,7 +3171,13 @@ static u32 eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
+         if (s_eng_view[i].surface == surface && s_eng_view[i].remap == remap &&
+             s_eng_view[i].format == rsx_format)
+             return s_eng_view[i].view;
+-    if (s_eng_view_count >= ENG_MAX_VIEWS) return 0;
++    if (s_eng_view_count >= ENG_MAX_VIEWS) {
++        static u32 logs = 0;
++        if (PS3_LOG_FIRST(logs, 1))
++            fprintf(stderr, "[metal] view table full (%u): remapped surface reads fail from"
++                            " here (engine texture drops)\n", (unsigned)ENG_MAX_VIEWS);
++        return 0;
++    }
+     u8 sel[4];
+     rsx_texture_component_remap(remap, rsx_format & 0x9Fu, sel);
+     /* A cube copy (eng_color_snapshot_cube) keeps its six faces. */
+@@ -3623,7 +3643,15 @@ static int eng_sampler_slot(const rsx_be_sampler_desc* d)
+                   | ((u64)(d->border & 3u) << 56);
+     for (u32 i = 0; i < s_eng_samp_count; i++)
+         if (s_eng_samp[i].key == key) return (int)i;
+-    if (s_eng_samp_count >= ENG_MAX_SAMPLERS) return -1;
++    if (s_eng_samp_count >= ENG_MAX_SAMPLERS) {
++        /* The draw goes ahead with the default sampler (eng_encode), so it
++         * may filter or wrap wrongly: logged, not silent (BACKLOG). */
++        static u32 logs = 0;
++        if (PS3_LOG_FIRST(logs, 1))
++            fprintf(stderr, "[metal] sampler table full (%u): new samplers fall back to the"
++                            " default one\n", (unsigned)ENG_MAX_SAMPLERS);
++        return -1;
++    }
+     MTLSamplerDescriptor* sd = [MTLSamplerDescriptor new];
+     sd.minFilter = d->min_linear ? MTLSamplerMinMagFilterLinear
+                                  : MTLSamplerMinMagFilterNearest;
+@@ -3745,10 +3773,14 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices,
+     if (!vertex_count || !stride) return;
+     if (s_eng_rec_count >= ENG_MAX_RECORDS) { s_eng_dropped++; return; }
+     u32 vb_off = 0, ib_off = 0;
+-    if (!eng_stage_copy(vertices, vertex_count * stride, &vb_off)) return;
+-    if (indices && index_count &&
+-        !eng_stage_copy(indices, index_count * (u32)sizeof(u32), &ib_off))
++    if (!eng_stage_copy(vertices, vertex_count * stride, &vb_off) ||
++        (indices && index_count &&
++         !eng_stage_copy(indices, index_count * (u32)sizeof(u32), &ib_off))) {
++        /* Counted with the record cap's drops, reported at each submit
++         * (batch 6 review M-3); eng_stage_reserve logs the cause. */
++        s_eng_dropped++;
+         return;
++    }
+ 
+     EngRecord* r = &s_eng_rec[s_eng_rec_count++];
+     *r = s_eng_pending;
+@@ -4553,8 +4585,26 @@ static void eng_dump_frame(id<MTLTexture> src)
+ static rsx_frame_series s_series;
+ static int s_series_ready;
+ 
++/* The device's allocated size and the process's physical footprint, one
++ * stderr line every 600 presents, beside the engine's surface-read and drop
++ * totals (batch 6 review M-4): the measure BACKLOG §2 asks for of what the
++ * pipeline and function tables (D93) cost in driver memory. */
++static void eng_memory_log(void)
++{
++    static unsigned presents;
++    if (++presents % 600u) return;
++    task_vm_info_data_t vm;
++    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
++    const unsigned long long fp =
++        task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n) == KERN_SUCCESS
++            ? (unsigned long long)vm.phys_footprint : 0ull;
++    fprintf(stderr, "[metal] memory after %u presents: device %llu MB, footprint %llu MB\n",
++            presents, (unsigned long long)[s_dev currentAllocatedSize] >> 20, fp >> 20);
++}
++
+ static void eng_series_present(id<MTLTexture> src)
+ {
++    eng_memory_log();
+     if (!s_series_ready) { rsx_fs_init_from_env(&s_series); s_series_ready = 1; }
+     if (!s_series.dir[0] && !s_series.stats) return;
+     u32 draws = 0, clears = 0;
+diff --git a/libs/video/tests/test_color_feedback_engine.c b/libs/video/tests/test_color_feedback_engine.c
+index 539dcb7..2e6932c 100644
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -92,6 +92,24 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+   * target first made as RGBA8 at pitch 8192 (1024 FP16 pixels a row), then samples 576x324
+   * of it; a row wider than the pitch still rejects. */
+  {rsx_dsp_surface sf={.color_format=11,.raster_type=1,.aa_sx=1,.aa_sy=1};eng_surface s={.w=2048,.h=2176,.fmt=RSX_BE_FMT_R16G16B16A16F,.pitch=8192};rsx_dsp_texture t={.format=0xFA,.dimension=2,.width=576,.height=324,.mipmaps=1,.pitch=8192,.depth=1};T(eng_color_feedback_subrect(&s,&t,&sf),"FP16 rectangle within the pitch of a wider tracked target is read");t.width=1100;T(!eng_color_feedback_subrect(&s,&t,&sf),"FP16 rectangle wider than the pitch holds is rejected");}
++ /* One surface per format at an address (D94): GT6's post chain draws its scratch 0x022C0000
++  * as RGBA8 and as FP16 by turns and reads each format's tiles in that format. A format switch
++  * makes a surface beside the first, which keeps its handle (and what it holds); a read takes
++  * the surface of its own format; a depth target at the address written before the latest
++  * colour write is not read instead (the shadow copy's zeta there, pass-dump source g); a
++  * transfer takes the surface written last. */
++ {up();m(M_TEX_UNIT+0x00,0x90000);u32 zs=eng_zdepth_get(RSX_LOCATION_LOCAL,0x40000,256,256);g.zdepths[zs].depth_serial=++g.write_serial;g.zdepths[zs].had_write=1;
++  draw_triangle();u32 tr[4];eng_current_target_set(tr);const u32 rgba=tr[0],hr=g.surfaces[rgba].handle;
++  m(M_SURFACE_FORMAT,0x14B);eng_current_target_set(tr);const u32 fp16=tr[0],hf=g.surfaces[fp16].handle;
++  T(fp16!=rgba&&hf!=hr&&stub.alive[hr]&&g.surfaces[rgba].fmt==RSX_BE_FMT_R8G8B8A8,"a target bound in another format at an address gets a surface beside the first, which stays");
++  m(M_TEX_UNIT+0x00,0x40000);draw_triangle();
++  T(stub.n_draw==2&&s_bind_src[0]=='S'&&stub.bound_tex[0]==hr,"an RGBA8 read there takes the RGBA8 surface, not the FP16 target nor the older depth");
++  u32 xb=0,yy=0;T(eng_surface_at(RSX_LOCATION_LOCAL,0x40000,1024,&xb,&yy)==fp16,"a transfer takes the surface written last (FP16)");
++  m(M_TEX_UNIT+4,1|(2<<4)|(0xBA<<8)|(1<<16));m(M_SURFACE_FORMAT,0x148);eng_current_target_set(tr);
++  T(tr[0]==rgba&&g.surfaces[rgba].handle==hr&&stub.alive[hf],"switching back finds the first surface again, and the FP16 one stays");
++  draw_triangle();T(stub.n_draw==3&&s_bind_src[0]=='S'&&stub.bound_tex[0]==hf,"an FP16 read takes the FP16 surface while the RGBA8 one is the target");
++  T(eng_surface_at(RSX_LOCATION_LOCAL,0x40000,1024,&xb,&yy)==rgba,"a transfer takes the surface written last (RGBA8)");
++  T(g.surfaces_shared==1,"the surface made beside another is counted once");down();}
+  /* SET_SURFACE_COLOR_TARGET NONE (a depth-only pass) writes no colour: its colour
+   * registers must not replace the target at that address. GT6's shadow pass leaves colour
+   * offset 0, pitch 64, 1024x1024 there while display buffer 0 is at offset 0. NONE is
+diff --git a/libs/video/tests/test_fp_decompiler.c b/libs/video/tests/test_fp_decompiler.c
+index 365dbf4..e91e437 100644
+--- a/libs/video/tests/test_fp_decompiler.c
++++ b/libs/video/tests/test_fp_decompiler.c
+@@ -332,11 +332,14 @@ int main(void)
+         check("mrt_a2c_odd_x",  hlsl, "(_rsx_a2c_p.x & 1u)\n"
+                                       "            ? ((_rsx_a2c_p.y & 1u) ? 0.375 : 0.625)\n"
+                                       "            : ((_rsx_a2c_p.y & 1u) ? 0.875 : 0.125);");
+-        /* Alpha to one (bit 8, D92): after the coverage test, target 0's
+-         * alpha is written as 1. */
++        /* Alpha to one (bit 8, D92): after the coverage test, every
++         * target's alpha is written as 1 (batch 6 review M-5): this
++         * program declares t0 and t1. */
+         check_true("mrt_a2one_patched", rsx_fp_apply_alpha_to_one(hlsl, sizeof(hlsl)) == 1);
+         check("mrt_a2one_type", hlsl, "PSOutput _rsx_a2one_out = _rsx_a2c_out;");
+-        check("mrt_a2one_set",  hlsl, "    _rsx_a2one_out.t0.a = 1.0;\n    return _rsx_a2one_out;\n}\n");
++        check("mrt_a2one_set",  hlsl, "    _rsx_a2one_out.t0.a = 1.0;\n"
++                                      "    _rsx_a2one_out.t1.a = 1.0;\n    return _rsx_a2one_out;\n}\n");
++        check_true("mrt_a2one_no_t2", strstr(hlsl, "t2.a") == NULL);
+         {
+             char one[512] = "float4 main(PSInput input) : SV_TARGET {\n    float4 r0 = 0;\n    return r0 * 0.5;\n}\n";
+             check_true("a2c_single_patched", rsx_fp_apply_alpha_to_coverage(one, sizeof one) == -1);
+diff --git a/libs/video/tests/test_shadow_metadata.c b/libs/video/tests/test_shadow_metadata.c
+index 57fac38..5be273b 100644
+--- a/libs/video/tests/test_shadow_metadata.c
++++ b/libs/video/tests/test_shadow_metadata.c
+@@ -14,7 +14,10 @@ int main(void){u8 uc[512]={0};char old[65536],now[65536];rsx_fp_shadow_desc d[16
+  const u32 bad[6][6]={{0xB1,2,0,1,0x01010000,3},{0xB3,2,0,1,0x01010000,3},{0xB0,2,1,1,0x01010000,3},{0xB0,1,0,1,0x01010000,3},{0xB0,2,0,2,0x01010000,3},{0xB0,2,0,1,0x01010000,8}};
+  for(int i=0;i<6;i++){rsx_fp_shadow_desc_from_texture(d,bad[i][0],bad[i][1],bad[i][2],bad[i][3],bad[i][4],bad[i][5]<<28,0x80000000);CHECK(d[0].enabled==2,"unsupported metadata flagged");CHECK(rsx_fp_decompile_buffered_shadow_ex(uc,16,64,0,d,now,sizeof now,&nc)<0,"unsupported active translation rejected");}
+  const u32 ops[5]={0x19,0x2F,0x31,0x33,0x34};rsx_fp_shadow_desc_from_texture(d,0xB0,2,0,1,0x01010000,3u<<28,0x80000000);
+- for(int i=0;i<5;i++){rsx_test_fp_instr(uc,RSX_TEST_FP_OPC(ops[i])|RSX_TEST_FP_MASK_XYZW|RSX_TEST_FP_INSRC_TC0|RSX_TEST_FP_END,RSX_TEST_FP_SRC_INPUT|RSX_TEST_FP_SWZ_IDENT);CHECK(rsx_fp_texture_units(uc,16)==1,"unsupported texture fetch still participates in activation");CHECK(rsx_fp_decompile_buffered_shadow_ex(uc,16,64,0,d,now,sizeof now,&nc)>0&&strstr(now,"(float4)(_rsx_shadow0("),"TXD, TXL, TXB, TEXBEM and TXPBEM on a comparison unit go through its compare helper (0064)");}
++ for(int i=0;i<5;i++){rsx_test_fp_instr(uc,RSX_TEST_FP_OPC(ops[i])|RSX_TEST_FP_MASK_XYZW|RSX_TEST_FP_INSRC_TC0|RSX_TEST_FP_END,RSX_TEST_FP_SRC_INPUT|RSX_TEST_FP_SWZ_IDENT);CHECK(rsx_fp_texture_units(uc,16)==1,"unsupported texture fetch still participates in activation");CHECK(rsx_fp_decompile_buffered_shadow_ex(uc,16,64,0,d,now,sizeof now,&nc)>0&&strstr(now,"(float4)(_rsx_shadow0("),"TXD, TXL, TXB, TEXBEM and TXPBEM on a comparison unit go through its compare helper (0064)");
++  /* Batch 5 review M-3: the call passes .xyz; only the projective TXPBEM divides by w. */
++  {const char* c=strstr(now,"_rsx_shadow0(("),*e=c?strchr(c,';'):NULL;char call[256]={0};if(c&&e&&(size_t)(e-c)<sizeof call)memcpy(call,c,(size_t)(e-c));
++   CHECK(strstr(call,").xyz")!=NULL,"a comparison fetch passes .xyz");CHECK((strstr(call,"/ (")!=NULL)==(ops[i]==0x34),"TXD, TXL, TXB and TEXBEM pass .xyz with no /w; TXPBEM divides by w");}}
+  for(u32 u=0;u<16;u++){rsx_test_fp_instr(uc+u*16,RSX_TEST_FP_OPC(0x17)|RSX_TEST_FP_TEXU(u)|RSX_TEST_FP_MASK_XYZW|RSX_TEST_FP_INSRC_TC0|(u==15?RSX_TEST_FP_END:0),RSX_TEST_FP_SRC_INPUT|RSX_TEST_FP_SWZ_IDENT);rsx_fp_shadow_desc_from_texture(&d[u],0xB0,2,0,1,0x02020000,3u<<28,0x80000000);}
+  CHECK(rsx_fp_texture_units(uc,256)==65535,"all sixteen unit mask");CHECK(rsx_fp_decompile_buffered_shadow_ex(uc,256,64,0,d,now,sizeof now,&nc)>0&&strstr(now,"_rsx_shadow_cmp15"),"bounded output supports sixteen comparison helpers");
+  printf("shadow metadata: %d checks, %d failures\n",checks,failures);return failures?1:0;}

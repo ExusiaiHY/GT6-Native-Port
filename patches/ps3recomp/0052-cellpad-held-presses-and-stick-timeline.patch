@@ -1,0 +1,490 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] cellPad: held presses with pressure, a stick timeline, host trigger travel
+
+Upstream: not yet submitted; written to be upstreamed (generic)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0051)
+
+What: scripted input could only tap a button (about 40 polls) and hold one
+stick position, which cannot drive a racing game: a throttle is held for
+seconds, at part travel, while the steering moves. Backward compatible:
+- PAD_SCRIPT events may be <t>:<mask> (a press, as before),
+  <t>+<dur>:<mask> (held from t until t+dur) or <t>+<dur>:<mask>@<p>
+  (held, with pressure p 0-255 on every pressure-capable button in mask).
+  Overlapping events OR their masks; the higher pressure wins.
+- PAD_STICK takes several ';'-separated segments lx,ly,rx,ry,start,end
+  (a segment without times holds for the whole run, as before). A segment's
+  position is applied to the report, no longer stored in the host state, so
+  outside every segment the sticks read the host's (128 with none or under
+  PAD_NO_HOST); before, the last position stayed after a window ended.
+- Both use the clock they used before (PAD_CLOCK=flips, or seconds since
+  the first cellPadGetData).
+- The SDL (and XInput) host path: a trigger past its digital threshold sets
+  the L2/R2 bit and its pressure word kept being forced to 255 by the rule
+  that gives injected digital bits full pressure, so a half-pressed trigger
+  read as full. That rule now applies only to a set bit with no pressure.
+  Sticks, face buttons (with pressure), L2/R2 (bit and travel) and
+  Start/Select were checked against the PS3 layout with a fake controller.
+  Known gap (review M-1): with a host pad attached, an L2/R2 bit set by
+  PAD_FILE, PAD_AUTOPRESS or the keyboard over a host trigger resting below
+  its threshold keeps the trigger's light travel instead of reading 255
+  (PAD_SCRIPT is not affected: it asks for 255). Rare; fix by raising to 255
+  when the host's own bit is clear.
+  Under PAD_CLOCK=flips a run whose flips stop freezes the script, including
+  a hold in progress (review M-3).
+Reference: the SDK's libpad documentation (CellPadData layout and pressure
+words); no emulator code.
+Tests: libs/input/tests/test_pad_holds.c (tools/test_pad_holds.py): held
+press lasts its duration, overlapping holds OR and take the higher
+pressure, stick segments return to centre between, an old-style press and
+stick unchanged, a host trigger sets R2 with its travel, PAD_NO_HOST ignores
+it. A fake clock and a fake SDL controller; SDL is never initialised, so no
+physical controller is read.
+
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index 4d03c44..9216067 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -910,6 +910,12 @@ skip_inject: ;
+     data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] = (u16)(hs->buttons & 0xFF);
+     data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] = (u16)((hs->buttons >> 8) & 0xFF);
+ 
++    /* Pressure that scripted input asks for, per CELL_PAD_CTRL_* bit (-1: none
++     * asked). A PAD_SCRIPT event sets its buttons' entries (its "@p", or 255);
++     * overlapping events take the highest. Applied in the pressure block. */
++    int inj_press[16];
++    for (int k = 0; k < 16; k++) inj_press[k] = -1;
++
+     /* PAD_AUTOPRESS: headless bring-up input -- pulse CROSS then START every few
+      * seconds of polling so boot screens that wait for input advance without a
+      * human at the pad. Env-gated test scaffolding, off by default. */
+@@ -923,16 +929,24 @@ skip_inject: ;
+               data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= 0x08;   /* START */
+       } }
+ 
+-    /* PAD_SCRIPT="<sec>:<mask>,<sec>:<mask>,..." -- press a NAMED button at a
+-     * given wall-clock second (or flip, under PAD_CLOCK=flips), each held ~250 ms. PAD_AUTOPRESS only pulses
+-     * CROSS and START, which is enough to clear a "press start" screen but not
+-     * to navigate a menu: You Don't Know Jack needs DOWN to move off its name
+-     * field before CROSS means anything. Masks are CELL_PAD_CTRL_* packed as
+-     * (DIGITAL2 << 8) | DIGITAL1: START 0x0008, UP 0x0010, DOWN 0x0040,
+-     * LEFT 0x0080, RIGHT 0x0020, CROSS 0x4000, CIRCLE 0x2000, TRIANGLE 0x1000.
+-     * Legit input simulation on the same footing as PAD_AUTOPRESS/PAD_STICK. */
++    /* PAD_SCRIPT="<ev>,<ev>,..." -- press NAMED buttons at given times: wall-clock
++     * seconds since the first cellPadGetData, or guest flips under PAD_CLOCK=flips.
++     * PAD_AUTOPRESS only pulses CROSS and START, which is enough to clear a "press
++     * start" screen but not to navigate a menu: You Don't Know Jack needs DOWN to
++     * move off its name field before CROSS means anything. Masks are
++     * CELL_PAD_CTRL_* packed as (DIGITAL2 << 8) | DIGITAL1: START 0x0008, UP
++     * 0x0010, DOWN 0x0040, LEFT 0x0080, RIGHT 0x0020, CROSS 0x4000, CIRCLE 0x2000,
++     * TRIANGLE 0x1000, L2 0x0100, R2 0x0200. Each <ev> is one of
++     *   <t>:<mask>              a press, held for 40 polls (as before);
++     *   <t>+<dur>:<mask>        held from t until t+dur (a throttle, a brake);
++     *   <t>+<dur>:<mask>@<p>    held, with pressure p (0-255) on every
++     *                           pressure-capable button in mask (L2/R2 are a
++     *                           racing game's throttle and brake).
++     * Without "@p" a pressed button reads full pressure. Overlapping events OR
++     * their masks and the higher pressure wins. Legit input simulation on the
++     * same footing as PAD_AUTOPRESS/PAD_STICK. */
+     { static int s_sc = -1;
+-      static struct { double t; unsigned mask; } ev[256]; static int n_ev = 0;
++      static struct { double t, dur; unsigned mask; int press; } ev[256]; static int n_ev = 0;
+       static unsigned long long t0 = 0;   /* not ULONGLONG: this builds on POSIX too */
+       if (s_sc < 0) {
+           s_sc = 0;
+@@ -941,10 +955,18 @@ skip_inject: ;
+               s_sc = 1; t0 = GetTickCount64();
+               const char* p = e;
+               while (*p && n_ev < 256) {
+-                  double t = strtod(p, (char**)&p);
++                  double t = strtod(p, (char**)&p), dur = -1.0;
++                  int press = -1;
++                  if (*p == '+') dur = strtod(p + 1, (char**)&p);
+                   if (*p == ':') p++;
+                   unsigned m = (unsigned)strtoul(p, (char**)&p, 0);
+-                  ev[n_ev].t = t; ev[n_ev].mask = m; n_ev++;
++                  if (*p == '@') {
++                      long v = strtol(p + 1, (char**)&p, 10);
++                      press = v < 0 ? 0 : v > 255 ? 255 : (int)v;
++                  }
++                  ev[n_ev].t = t; ev[n_ev].dur = dur; ev[n_ev].mask = m; ev[n_ev].press = press;
++                  n_ev++;
++                  while (*p && *p != ',') p++;   /* skip anything unparsed in this event */
+                   while (*p == ',' || *p == ' ') p++;
+               }
+               printf("[cellPad] PAD_SCRIPT: %d event(s)%s\n", n_ev,
+@@ -953,23 +975,37 @@ skip_inject: ;
+       }
+       if (s_sc && port_no == 0) {
+           double now = pad_clock(t0);
+-          /* Latch, do not window. A fixed time window is missed whenever the
+-           * title stops polling the pad for longer than the window (it does
+-           * exactly that on a loading screen), so the press silently never
+-           * happens. Fire on the first poll at or after the event time and
+-           * hold it for a fixed number of polls, which is what a real press
+-           * looks like regardless of poll rate. */
++          /* A press latches, it does not window. A fixed time window is missed
++           * whenever the title stops polling the pad for longer than the window
++           * (it does exactly that on a loading screen), so the press silently
++           * never happens. Fire on the first poll at or after the event time and
++           * hold it for a fixed number of polls, which is what a real press looks
++           * like regardless of poll rate. A hold is a stated window instead: it
++           * is down from t and up again at t+dur, however often the title polls. */
+           static int fired[256], held[256];
+           for (int i = 0; i < n_ev; i++) {
+-              if (!fired[i] && now >= ev[i].t) { fired[i] = 1; held[i] = 40; }
+-              if (held[i] > 0) {
+-                  held[i]--;
+-                  data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(ev[i].mask & 0xFF);
+-                  data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((ev[i].mask >> 8) & 0xFF);
+-                  static int said[256];
+-                  if (!said[i]) { said[i] = 1;
+-                      printf("[cellPad] PAD_SCRIPT t=%.1fs press 0x%04X\n", ev[i].t, ev[i].mask); }
++              int down;
++              if (ev[i].dur < 0) {
++                  if (!fired[i] && now >= ev[i].t) { fired[i] = 1; held[i] = 40; }
++                  down = held[i] > 0;
++                  if (down) held[i]--;
++              } else {
++                  down = now >= ev[i].t && now < ev[i].t + ev[i].dur;
+               }
++              if (!down) continue;
++              data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(ev[i].mask & 0xFF);
++              data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((ev[i].mask >> 8) & 0xFF);
++              const int pv = ev[i].press >= 0 ? ev[i].press : 255;
++              for (int k = 0; k < 16; k++)
++                  if ((ev[i].mask >> k) & 1 && pv > inj_press[k]) inj_press[k] = pv;
++              static int said[256];
++              if (!said[i]) { said[i] = 1;
++                  if (ev[i].dur < 0)
++                      printf("[cellPad] PAD_SCRIPT t=%.1fs press 0x%04X\n", ev[i].t, ev[i].mask);
++                  else
++                      printf("[cellPad] PAD_SCRIPT t=%.1fs hold %.1fs 0x%04X pressure %d\n",
++                             ev[i].t, ev[i].dur, ev[i].mask, pv);
++                  fflush(stdout); }
+           }
+       } }
+ 
+@@ -1014,26 +1050,43 @@ skip_inject: ;
+       } }
+ 
+     /* Analog sticks */
+-    /* PAD_STICK="lx,ly,rx,ry" (0-255, 128 = centred): hold the analog sticks at
+-     * fixed positions. Rubber Ducky drives its camera from the sticks and never
+-     * moves on its own, so with no host pad the view is frozen wherever it
+-     * started -- which can leave the subject of the demo off-screen or too far
+-     * away to make out. Legit input simulation, same footing as YDKJ_INJECT_PAD. */
+-    { static int s_st = -1;
+-      static unsigned char s_v[4] = {128,128,128,128};
+-      /* Optional 5th/6th fields: the seconds the hold starts and ends, so the menus
+-       * before gameplay are not driven by it (PAD_STICK="128,0,128,128,300,320"). */
+-      static double s_from = 0, s_until = 1e30; static unsigned long long s_t0 = 0;
++    /* PAD_STICK="lx,ly,rx,ry[,start,end][;lx,ly,rx,ry,start,end...]" (0-255, 128 =
++     * centred): hold the analog sticks at fixed positions. Rubber Ducky drives its
++     * camera from the sticks and never moves on its own, so with no host pad the
++     * view is frozen wherever it started -- which can leave the subject of the demo
++     * off-screen or too far away to make out. Each ';'-separated segment holds its
++     * position from start to end (seconds since the first cellPadGetData, or flips
++     * under PAD_CLOCK=flips, as PAD_SCRIPT), so the menus before gameplay are not
++     * driven by it (PAD_STICK="128,0,128,128,300,320"); a segment without times
++     * holds for the whole run. Where segments overlap the first listed wins.
++     * Outside every segment the sticks are what the host pad says, which is 128
++     * with none (or under PAD_NO_HOST): a segment's position is applied to this
++     * report only, never stored in the host state, so it ends at its end time.
++     * Legit input simulation, same footing as YDKJ_INJECT_PAD. */
++    int stick_on = 0; unsigned char stick_v[4] = {128,128,128,128};
++    { static int s_st = -1, n_seg = 0;
++      static struct { unsigned char v[4]; double from, until; } seg[64];
++      static unsigned long long s_t0 = 0;
+       if (!s_t0) s_t0 = GetTickCount64();
+       if (s_st < 0) { const char* e = getenv("PAD_STICK");
+         s_st = e ? 1 : 0;
+-        if (e) { int a=128,b=128,c=128,d=128;
+-                 sscanf(e, "%d,%d,%d,%d,%lf,%lf", &a,&b,&c,&d,&s_from,&s_until);
+-                 s_v[0]=(unsigned char)a; s_v[1]=(unsigned char)b;
+-                 s_v[2]=(unsigned char)c; s_v[3]=(unsigned char)d; } }
+-      if (s_st && pad_clock(s_t0) >= s_from && pad_clock(s_t0) < s_until) { hs->analog_lx = s_v[0]; hs->analog_ly = s_v[1];
+-                  hs->analog_rx = s_v[2]; hs->analog_ry = s_v[3];
+-                  hs->connected = 1; }
++        while (e && *e && n_seg < 64) {
++            int a=128,b=128,c=128,d=128; double from = 0, until = 1e30;
++            sscanf(e, "%d,%d,%d,%d,%lf,%lf", &a,&b,&c,&d,&from,&until);
++            seg[n_seg].v[0]=(unsigned char)a; seg[n_seg].v[1]=(unsigned char)b;
++            seg[n_seg].v[2]=(unsigned char)c; seg[n_seg].v[3]=(unsigned char)d;
++            seg[n_seg].from = from; seg[n_seg].until = until; n_seg++;
++            e = strchr(e, ';');
++            if (e) e++;
++        }
++        if (s_st) { printf("[cellPad] PAD_STICK: %d segment(s)\n", n_seg); fflush(stdout); } }
++      if (s_st && n_seg) {
++          const double now = pad_clock(s_t0);
++          for (int i = 0; i < n_seg && !stick_on; i++)
++              if (now >= seg[i].from && now < seg[i].until) {
++                  stick_on = 1; memcpy(stick_v, seg[i].v, 4);
++              }
++      }
+       /* PAD_SWEEP=<seconds per step>: walk the sticks through a fixed set of
+        * deflections instead of holding one. Guessing a single stick position and
+        * re-running costs ~5 minutes a try; a sweep answers "can input move the
+@@ -1061,10 +1114,10 @@ skip_inject: ;
+                 fprintf(stderr, "[PADSWEEP] step %d: l=(%u,%u) r=(%u,%u)%c", k,
+                         steps[k][0], steps[k][1], steps[k][2], steps[k][3], 10); } }
+         } } }
+-    data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = hs->analog_rx;
+-    data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = hs->analog_ry;
+-    data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = hs->analog_lx;
+-    data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y]  = hs->analog_ly;
++    data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = stick_on ? stick_v[2] : hs->analog_rx;
++    data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = stick_on ? stick_v[3] : hs->analog_ry;
++    data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = stick_on ? stick_v[0] : hs->analog_lx;
++    data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y]  = stick_on ? stick_v[1] : hs->analog_ly;
+ 
+     /* Pressure-sensitive buttons (only meaningful if PRESS_ON) */
+     if (setting & CELL_PAD_SETTING_PRESS_ON) {
+@@ -1080,11 +1133,16 @@ skip_inject: ;
+         data->button[CELL_PAD_BTN_OFFSET_PRESS_R1]       = hs->press_r1;
+         data->button[CELL_PAD_BTN_OFFSET_PRESS_L2]       = hs->trigger_l2;
+         data->button[CELL_PAD_BTN_OFFSET_PRESS_R2]       = hs->trigger_r2;
+-        /* A button whose digital bit is set reads full pressure. Injected
+-         * input (PAD_FILE/PAD_SCRIPT/PAD_AUTOPRESS, keyboard) only sets the
+-         * digital bits, and the host values above zeroed any pressure it had
+-         * written -- so a title keying its menus off the pressure words (GH3,
+-         * Tornado Outbreak's title screen) never saw the press. */
++        /* A button whose digital bit is set and that has no pressure reads
++         * full pressure. Injected input (PAD_FILE/PAD_AUTOPRESS, keyboard)
++         * only sets the digital bits, and the host values above zeroed any
++         * pressure it had written -- so a title keying its menus off the
++         * pressure words (GH3, Tornado Outbreak's title screen) never saw the
++         * press. A host trigger keeps its travel: an SDL/XInput L2/R2 past its
++         * digital threshold has a non-zero pressure, which used to be raised to
++         * 255 here, so a half-pressed throttle read as full. PAD_SCRIPT asks
++         * for its own pressure (inj_press); the higher of it and the host's
++         * wins. */
+         static const struct { u8 word; u8 bit; u8 off; } pm[] = {
+             { CELL_PAD_BTN_OFFSET_DIGITAL1, 0x20, CELL_PAD_BTN_OFFSET_PRESS_RIGHT },
+             { CELL_PAD_BTN_OFFSET_DIGITAL1, 0x80, CELL_PAD_BTN_OFFSET_PRESS_LEFT },
+@@ -1098,9 +1156,17 @@ skip_inject: ;
+             { CELL_PAD_BTN_OFFSET_DIGITAL2, 0x08, CELL_PAD_BTN_OFFSET_PRESS_R1 },
+             { CELL_PAD_BTN_OFFSET_DIGITAL2, 0x01, CELL_PAD_BTN_OFFSET_PRESS_L2 },
+             { CELL_PAD_BTN_OFFSET_DIGITAL2, 0x02, CELL_PAD_BTN_OFFSET_PRESS_R2 } };
+-        for (unsigned k = 0; k < sizeof pm / sizeof pm[0]; k++)
+-            if ((data->button[pm[k].word] & pm[k].bit) && data->button[pm[k].off] < 255)
++        for (unsigned k = 0; k < sizeof pm / sizeof pm[0]; k++) {
++            if (!(data->button[pm[k].word] & pm[k].bit)) continue;
++            int bit = 0;
++            while (bit < 8 && !((pm[k].bit >> bit) & 1)) bit++;
++            const int want = inj_press[(pm[k].word == CELL_PAD_BTN_OFFSET_DIGITAL2 ? 8 : 0) + bit];
++            if (want >= 0) {
++                if (want > data->button[pm[k].off]) data->button[pm[k].off] = (u16)want;
++            } else if (data->button[pm[k].off] == 0) {
+                 data->button[pm[k].off] = 255;
++            }
++        }
+     }
+ 
+     /* Sensor data (only meaningful if SENSOR_ON) */
+diff --git a/libs/input/tests/test_pad_holds.c b/libs/input/tests/test_pad_holds.c
+new file mode 100644
+index 0000000..d9021c0
+--- /dev/null
++++ b/libs/input/tests/test_pad_holds.c
+@@ -0,0 +1,160 @@
++/* cellPad scripted input over time: PAD_SCRIPT held presses with pressure and
++ * PAD_STICK segments, plus the SDL host path's triggers, sticks and buttons.
++ * Actual cellPadGetData with a fake clock and a fake SDL controller (as
++ * test_pad_file_reports.c); no game, and no physical controller is opened
++ * (SDL is never initialised). One case per process: cellPad reads its
++ * environment once. */
++#include <time.h>
++#include <stdint.h>
++static uint64_t fake_ms=1000;
++static int fixture_clock_gettime(clockid_t id,struct timespec* ts)
++{ (void)id;ts->tv_sec=fake_ms/1000;ts->tv_nsec=(fake_ms%1000)*1000000;return 0; }
++#define clock_gettime fixture_clock_gettime
++#include "../cellPad.c"
++#undef clock_gettime
++#include <assert.h>
++#include <sys/mman.h>
++
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo,g_ww_hi;
++void ppu_resv_break_store(uint64_t a){(void)a;}
++void ps3_ww_report_inline(uint32_t a,uint64_t v,int w){(void)a;(void)v;(void)w;}
++int spu_coh_is_reserved(uint32_t a){(void)a;return 0;}
++void spu_coh_notify_write(uint32_t a){(void)a;}
++void spu_lockline_lock(void){}
++void spu_lockline_unlock(void){}
++u32 cellGcm_flip_request_count(void){return 0;}
++
++/* The fake controller: buttons as CELL_PAD_CTRL_* bits, axes as SDL values. */
++static int device,attached;
++static u16 dev_buttons;
++static Sint16 dev_axis[SDL_CONTROLLER_AXIS_MAX];
++void SDL_GameControllerUpdate(void){}
++SDL_bool SDL_IsGameController(int n){(void)n;return SDL_FALSE;}
++SDL_bool SDL_GameControllerGetAttached(SDL_GameController* gc)
++{return gc==(SDL_GameController*)&device && attached;}
++void SDL_GameControllerClose(SDL_GameController* gc){(void)gc;}
++int SDL_GameControllerRumble(SDL_GameController* gc,Uint16 lo,Uint16 hi,Uint32 ms)
++{(void)gc;(void)lo;(void)hi;(void)ms;return 0;}
++Uint8 SDL_GameControllerGetButton(SDL_GameController* gc,SDL_GameControllerButton b)
++{
++    (void)gc;
++    switch(b){
++    case SDL_CONTROLLER_BUTTON_A:return !!(dev_buttons&CELL_PAD_CTRL_CROSS);
++    case SDL_CONTROLLER_BUTTON_B:return !!(dev_buttons&CELL_PAD_CTRL_CIRCLE);
++    case SDL_CONTROLLER_BUTTON_X:return !!(dev_buttons&CELL_PAD_CTRL_SQUARE);
++    case SDL_CONTROLLER_BUTTON_Y:return !!(dev_buttons&CELL_PAD_CTRL_TRIANGLE);
++    case SDL_CONTROLLER_BUTTON_START:return !!(dev_buttons&CELL_PAD_CTRL_START);
++    case SDL_CONTROLLER_BUTTON_BACK:return !!(dev_buttons&CELL_PAD_CTRL_SELECT);
++    default:return 0;
++    }
++}
++Sint16 SDL_GameControllerGetAxis(SDL_GameController* gc,SDL_GameControllerAxis a)
++{(void)gc;return a>=0&&a<SDL_CONTROLLER_AXIS_MAX?dev_axis[a]:0;}
++
++static CellPadData* guest=(CellPadData*)(uintptr_t)0x100;
++static void read_pad(void){assert(cellPadGetData(0,guest)==CELL_OK);}
++static u16 word(unsigned n){return vm_read16(0x104+n*2);}
++static u16 buttons(void)
++{return word(CELL_PAD_BTN_OFFSET_DIGITAL1)|(word(CELL_PAD_BTN_OFFSET_DIGITAL2)<<8);}
++/* Read the pad at `sec` seconds after the first poll (made at fake_ms 1000). */
++static void at(double sec){fake_ms=1000+(uint64_t)(sec*1000.0+0.5);read_pad();}
++static u16 lx(void){return word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X);}
++static u16 ly(void){return word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y);}
++static u16 rx(void){return word(CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X);}
++static u16 ry(void){return word(CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y);}
++
++int main(int argc,char** argv)
++{
++    assert(argc==2);const char* c=argv[1];
++    vm_base=mmap(NULL,0x10000,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
++    assert(vm_base!=MAP_FAILED);ppu_vm_size=0x10000;
++    s_pad_initialized=1;s_max_connect=7;
++    for(int i=0;i<PAD_MAX_HOST_PORTS;i++)pad_host_release(&s_host_state[i]);
++    s_port_setting[0]=CELL_PAD_SETTING_PRESS_ON;
++    if(!strcmp(c,"held_press_lasts_its_duration")){
++        setenv("PAD_SCRIPT","2+3:0x4000",1);
++        at(0);assert(!buttons());
++        at(1.9);assert(!buttons());
++        at(2.0);assert(buttons()==CELL_PAD_CTRL_CROSS);
++        /* far more polls than an old-style press's 40: still held */
++        for(int k=0;k<500;k++){at(2.0+k*0.005);assert(buttons()==CELL_PAD_CTRL_CROSS);}
++        at(4.99);assert(buttons()==CELL_PAD_CTRL_CROSS);
++        assert(word(CELL_PAD_BTN_OFFSET_PRESS_CROSS)==255);
++        at(5.0);assert(!buttons());assert(word(CELL_PAD_BTN_OFFSET_PRESS_CROSS)==0);
++        at(9.0);assert(!buttons());
++    }else if(!strcmp(c,"overlapping_holds_or_and_take_max_pressure")){
++        setenv("PAD_SCRIPT","1+4:0x4000@100,2+4:0x6000@200,3+1:0x0200@60,3+1:0x0200@40",1);
++        at(0);at(0.5);assert(!buttons());
++        at(1.5);assert(buttons()==CELL_PAD_CTRL_CROSS);
++        assert(word(CELL_PAD_BTN_OFFSET_PRESS_CROSS)==100);
++        assert(word(CELL_PAD_BTN_OFFSET_PRESS_CIRCLE)==0);
++        at(2.5);assert(buttons()==(CELL_PAD_CTRL_CROSS|CELL_PAD_CTRL_CIRCLE));
++        assert(word(CELL_PAD_BTN_OFFSET_PRESS_CROSS)==200);
++        assert(word(CELL_PAD_BTN_OFFSET_PRESS_CIRCLE)==200);
++        at(3.5);assert(buttons()==(CELL_PAD_CTRL_CROSS|CELL_PAD_CTRL_CIRCLE|CELL_PAD_CTRL_R2));
++        assert(word(CELL_PAD_BTN_OFFSET_PRESS_R2)==60);
++        assert(word(CELL_PAD_BTN_OFFSET_PRESS_L2)==0);
++        at(4.5);assert(!(buttons()&CELL_PAD_CTRL_R2) && word(CELL_PAD_BTN_OFFSET_PRESS_R2)==0);
++        at(5.5);assert(buttons()==(CELL_PAD_CTRL_CROSS|CELL_PAD_CTRL_CIRCLE));
++        assert(word(CELL_PAD_BTN_OFFSET_PRESS_CROSS)==200);
++        at(6.0);assert(!buttons());
++        assert(word(CELL_PAD_BTN_OFFSET_PRESS_CROSS)==0 && word(CELL_PAD_BTN_OFFSET_PRESS_CIRCLE)==0);
++    }else if(!strcmp(c,"stick_segments_return_to_centre_between")){
++        setenv("PAD_STICK","128,0,128,128,1,2;255,128,30,200,3,4",1);
++        at(0);at(0.5);assert(lx()==128&&ly()==128&&rx()==128&&ry()==128);
++        at(1.5);assert(lx()==128&&ly()==0&&rx()==128&&ry()==128);
++        at(2.5);assert(lx()==128&&ly()==128&&rx()==128&&ry()==128);
++        at(3.5);assert(lx()==255&&ly()==128&&rx()==30&&ry()==200);
++        at(4.0);assert(lx()==128&&ly()==128&&rx()==128&&ry()==128);
++        at(9.0);assert(lx()==128&&ly()==128&&rx()==128&&ry()==128);
++    }else if(!strcmp(c,"single_old_style_press_unchanged")){
++        setenv("PAD_SCRIPT","1:0x4000",1);
++        setenv("PAD_STICK","140,150,160,170",1);
++        at(0);at(0.5);assert(!buttons());assert(lx()==140&&ly()==150&&rx()==160&&ry()==170);
++        /* fires on the first poll at or after 1 s and is held for 40 polls,
++         * however long they take */
++        for(int k=0;k<40;k++){at(1.0+k*0.5);assert(buttons()==CELL_PAD_CTRL_CROSS);
++                              assert(word(CELL_PAD_BTN_OFFSET_PRESS_CROSS)==255);}
++        at(30.0);assert(!buttons());
++        assert(lx()==140&&ly()==150&&rx()==160&&ry()==170);
++    }else if(!strcmp(c,"host_trigger_sets_r2_bit_and_pressure")){
++        s_sdl_controllers[0]=(SDL_GameController*)&device;attached=1;
++        dev_axis[SDL_CONTROLLER_AXIS_TRIGGERRIGHT]=16384;   /* half way */
++        dev_axis[SDL_CONTROLLER_AXIS_TRIGGERLEFT]=32767;    /* full */
++        dev_axis[SDL_CONTROLLER_AXIS_LEFTX]=-32768;         /* full left */
++        dev_axis[SDL_CONTROLLER_AXIS_LEFTY]=32767;          /* full down */
++        dev_axis[SDL_CONTROLLER_AXIS_RIGHTX]=32767;
++        dev_axis[SDL_CONTROLLER_AXIS_RIGHTY]=-32768;        /* full up */
++        dev_buttons=CELL_PAD_CTRL_CROSS|CELL_PAD_CTRL_START|CELL_PAD_CTRL_SELECT;
++        at(0);at(0.1);
++        assert(buttons()==(CELL_PAD_CTRL_CROSS|CELL_PAD_CTRL_START|CELL_PAD_CTRL_SELECT|
++                           CELL_PAD_CTRL_L2|CELL_PAD_CTRL_R2));
++        /* the trigger's travel, not full pressure because its bit is set */
++        u16 r2=word(CELL_PAD_BTN_OFFSET_PRESS_R2);
++        assert(r2>=126&&r2<=128);
++        assert(word(CELL_PAD_BTN_OFFSET_PRESS_L2)==255);
++        assert(word(CELL_PAD_BTN_OFFSET_PRESS_CROSS)==255);
++        assert(word(CELL_PAD_BTN_OFFSET_PRESS_CIRCLE)==0);
++        assert(lx()==0&&ly()==255&&rx()==255&&ry()==0);
++        /* a light touch below the digital threshold: pressure, no bit */
++        dev_axis[SDL_CONTROLLER_AXIS_TRIGGERRIGHT]=2000;dev_buttons=0;
++        at(0.2);assert(!(buttons()&CELL_PAD_CTRL_R2));
++        assert(word(CELL_PAD_BTN_OFFSET_PRESS_R2)>0&&word(CELL_PAD_BTN_OFFSET_PRESS_R2)<20);
++        assert(!(buttons()&(CELL_PAD_CTRL_CROSS|CELL_PAD_CTRL_START|CELL_PAD_CTRL_SELECT)));
++    }else if(!strcmp(c,"pad_no_host_ignores_host_trigger")){
++        setenv("PAD_NO_HOST","1",1);
++        s_sdl_controllers[0]=(SDL_GameController*)&device;attached=1;
++        dev_axis[SDL_CONTROLLER_AXIS_TRIGGERRIGHT]=32767;
++        dev_axis[SDL_CONTROLLER_AXIS_LEFTX]=-32768;
++        dev_buttons=CELL_PAD_CTRL_CROSS;
++        at(0.1);at(0.2);
++        assert(!buttons());
++        assert(word(CELL_PAD_BTN_OFFSET_PRESS_R2)==0&&word(CELL_PAD_BTN_OFFSET_PRESS_CROSS)==0);
++        assert(lx()==128);
++    }else{fprintf(stderr,"unknown case %s\n",c);return 2;}
++    printf("PASS %s\n",c);
++    return 0;
++}
+diff --git a/tools/test_pad_holds.py b/tools/test_pad_holds.py
+new file mode 100644
+index 0000000..4b7e9b1
+--- /dev/null
++++ b/tools/test_pad_holds.py
+@@ -0,0 +1,33 @@
++#!/usr/bin/env python3
++"""cellPad scripted holds, pressure, stick segments and the SDL host path, through the
++actual cellPadGetData with a fake clock and a fake SDL controller; no live game, and no
++physical controller is opened."""
++import os, pathlib, shlex, subprocess, sys, tempfile
++r = pathlib.Path(__file__).resolve().parents[1]
++if os.name == 'nt':
++    print('SKIP: the fake-clock SDL fixture uses a POSIX toolchain'); raise SystemExit(0)
++CASES = ('held_press_lasts_its_duration', 'overlapping_holds_or_and_take_max_pressure',
++         'stick_segments_return_to_centre_between', 'single_old_style_press_unchanged',
++         'host_trigger_sets_r2_bit_and_pressure', 'pad_no_host_ignores_host_trigger')
++with tempfile.TemporaryDirectory(prefix='pad-holds-') as d:
++    exe = pathlib.Path(d) / 'fixture'
++    sdl = lambda *a: subprocess.check_output(['sdl2-config', *a], text=True)
++    link = ['-Wl,-dead_strip'] if sys.platform == 'darwin' else ['-Wl,--gc-sections', '-pthread', '-lm']
++    cmd = [os.environ.get('CC', 'cc'), '-std=gnu17', '-O2', '-UNDEBUG', '-ffunction-sections',
++           '-fdata-sections', *link, '-I' + str(r / 'include'),
++           '-I' + sdl('--prefix').strip() + '/include', *shlex.split(sdl('--cflags')),
++           str(r / 'libs/input/tests/test_pad_holds.c'), *shlex.split(sdl('--libs')), '-o', str(exe)]
++    b = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
++    if b.returncode:
++        print(b.stdout + b.stderr); raise SystemExit(1)
++    # Only what each case sets reaches cellPad: no PAD_* from the shell, no real pad.
++    env = {k: v for k, v in os.environ.items() if not k.startswith(('PAD_', 'YDKJ_'))}
++    ok = True
++    for c in CASES:
++        x = subprocess.run([str(exe), c], env=env, capture_output=True, text=True, timeout=10)
++        last = (x.stdout.strip().splitlines() or [''])[-1]
++        print(c, 'ok' if x.returncode == 0 else f'FAILED ({x.returncode})', last, flush=True)
++        if x.returncode:
++            print(x.stdout[-2000:] + x.stderr[-2000:])
++            ok = False
++    raise SystemExit(0 if ok else 1)

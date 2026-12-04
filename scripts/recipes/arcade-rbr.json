@@ -1,0 +1,70 @@
+{
+  "_comment": "Reference race (milestone 5, D123): Arcade Single Race, Red Bull Ring Short Track, from a clone of play-car-20261101, flip-clocked, silent. The script of run 20261107-043253 (FINDINGS Task 5 batch 22). Rolling start at about present 8,580; RESULTS at about 14,040; replay from about 14,700; Start at 16,600 gives the race menu. --presents 11000 is the short reference run, --presents 16600 the full race and replay.",
+  "clone_from": "play-car-20261101",
+  "pad_clock": "flips",
+  "presses": [
+    "2400:cross"
+  ],
+  "holds": [
+    "2800+5:cross",
+    "3100+5:cross",
+    "3400+5:cross",
+    "3700+5:cross",
+    "4000+5:cross",
+    "4300+4:left",
+    "4400+5:cross",
+    "5000+5:cross",
+    "5600+5:cross",
+    "6200+5:cross",
+    "6800+5:cross",
+    "7200+4:cross",
+    "7600+4:cross",
+    "8000+4:cross",
+    "8400+4:cross",
+    "8530+130:cross@150",
+    "8760+290:cross@150",
+    "9100+290:cross@150",
+    "9440+290:cross@150",
+    "9780+290:cross@150",
+    "10120+290:cross@150",
+    "10460+290:cross@150",
+    "10800+290:cross@150",
+    "11140+290:cross@150",
+    "11480+290:cross@150",
+    "11820+290:cross@150",
+    "12160+290:cross@150",
+    "12500+290:cross@150",
+    "12840+290:cross@150",
+    "13180+290:cross@150",
+    "13520+290:cross@150",
+    "13860+290:cross@150",
+    "14200+290:cross@150",
+    "14540+290:cross@150",
+    "14880+290:cross@150",
+    "15220+290:cross@150",
+    "15560+290:cross@150",
+    "15900+290:cross@150",
+    "16600+5:start",
+    "17400+5:circle",
+    "18000+5:circle"
+  ],
+  "sticks": [],
+  "windows": {
+    "race": [
+      8700,
+      11000
+    ],
+    "race_full": [
+      8700,
+      "results"
+    ],
+    "replay": [
+      14700,
+      16500
+    ]
+  },
+  "markers": {
+    "results": 14000
+  },
+  "stop_after_presents": 11000
+}

@@ -1,0 +1,96 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] page faults: an SPU DMA into a page-fault area no longer
+ commits the page behind the title's pager
+
+Upstream: not yet submitted; written to be upstreamed (generic)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0069)
+
+What: the SPU DMA guard (mfc_ea_range_committed, runtime/spu/spu_dma.h)
+commits a guest page it finds reserved. The macOS VirtualQuery shim reports
+an inaccessible (PROT_NONE) page as reserved, and every unmapped page of an
+area with page-fault notification (lv2 327, patch 0029) is inaccessible. So
+an SPU's PUT into such a page made it readable and writable with no memory
+object mapped: the title's pager was never told, never tracked it, and data
+it later placed at those addresses was never paged in; reads saw what the SPU
+had left there. In Gran Turismo 6 (second boot, loading a save) the save's
+decompression leaves pages of its 16 MB paged heap opened this way; in runs
+where the user database's 8 MB region is then allocated over them, SQLite's
+first read of the database sees stale bytes, GT6 judges the file broken,
+deletes and rebuilds it, and stops on a no-button "Insufficient free space on
+HDD" dialog (code 0x1a). Which runs hit it depends on allocation order.
+
+327 now marks the area's pages in the guard's committed-page bitmap
+(spu_vm_pagemap.c), so the guard never commits there: its copy touches the
+page like any host access, which faults to the pager as a thread with no PPU
+identity (D52) and waits until the pager has mapped the page.
+Reference: lv2 suspends an SPU thread whose DMA meets an unmapped page of
+such an area and sends the pager the page-fault event (with the SPU type;
+here the PPU type under a host fault id, D52's documented departure), as
+RPCS3 models it (Utilities/Thread.cpp's access-violation handler, read as a
+reference; GPL code, nothing copied).
+Tests: tests/test_mmapper_page_fault.c: after 327 every page of the area, and
+no page around it, is marked for the guard, and the pages stay unmapped
+(failed first).
+diff --git a/runtime/syscalls/sys_mmapper_pf.c b/runtime/syscalls/sys_mmapper_pf.c
+--- a/runtime/syscalls/sys_mmapper_pf.c
++++ b/runtime/syscalls/sys_mmapper_pf.c
+@@ -118,6 +118,7 @@
+ 
+ extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;
+ extern void (*g_evt_queue_destroy_hook)(uint32_t queue_id);   /* sys_event.c */
++extern unsigned char g_vm_page_bitmap[65536 / 8];             /* spu/spu_vm_pagemap.c */
+ 
+ static mm_object* obj_of(uint32_t id)
+ {
+@@ -469,6 +470,17 @@
+     }
+     for (uint32_t p = 0; p < pages; p++)
+         if (!slot->mapped[p]) host_protect(rs + p * MM_PAGE, MM_PAGE, 0);
++    /* The SPU DMA guard (mfc_ea_range_committed, spu/spu_dma.h) commits a page it
++     * finds reserved, and an inaccessible page reads back as reserved: an SPU's PUT
++     * into an unmapped page here made it accessible with nothing mapped, so the pager
++     * never learnt of it and later data placed there was never paged in (Gran
++     * Turismo 6's user database, patch 0070). Mark the area's pages as known to the
++     * guard: its copy then touches the page like any host access, which faults to
++     * the pager below (a thread with no PPU identity, D52) and waits for the map.
++     * lv2 suspends an SPU thread whose DMA meets an unmapped page of such an area
++     * and tells the pager the same way (with the SPU type; see D52's departure). */
++    for (uint32_t pg = rs >> 16; pg < (uint32_t)(((uint64_t)re + 0xFFFFu) >> 16); pg++)
++        g_vm_page_bitmap[pg >> 3] |= (unsigned char)(1u << (pg & 7));
+     if (!s_veh_installed) { s_veh_installed = 1; AddVectoredExceptionHandler(1, pf_veh); }
+     g_evt_queue_destroy_hook = ps3_pf_queue_destroyed;
+     __atomic_store_n(&slot->end, re, __ATOMIC_RELEASE);
+diff --git a/tests/test_mmapper_page_fault.c b/tests/test_mmapper_page_fault.c
+--- a/tests/test_mmapper_page_fault.c
++++ b/tests/test_mmapper_page_fault.c
+@@ -29,6 +29,9 @@
+ void ppu_thread_note_block(uint64_t tid) { (void)tid; }
+ int spu_dispatch_frame_by_queue(uint32_t q, uint32_t f) { (void)q; (void)f; return 0; }
+ void ppu_dump_guest_stack(ppu_context* c, const char* t) { (void)c; (void)t; }
++/* runtime/spu/spu_vm_pagemap.c: the SPU DMA guard's committed-page cache (spu_dma.h). */
++unsigned char g_vm_page_bitmap[65536 / 8];
++static int dma_known(uint32_t a) { return (g_vm_page_bitmap[(a >> 16) >> 3] >> ((a >> 16) & 7)) & 1; }
+ 
+ /* The port's vectored-handler shim, reduced to the one handler under test. */
+ static PVECTORED_EXCEPTION_HANDLER s_handler;
+@@ -314,6 +317,19 @@
+     CHECK(enable(g_area, g_q) == CELL_OK, "327 at the area's start with a live queue");
+     CHECK((uint32_t)enable(g_area, g_q) == CELL_EBUSY, "327 a second time for the area is EBUSY");
+     CHECK(ps3_pf_page_unmapped(g_area + 0x20000), "the area's pages are now unmapped");
++    /* Patch 0070: the SPU DMA guard (mfc_ea_range_committed, spu_dma.h) commits a page it
++     * finds reserved (PROT_NONE reads as MEM_RESERVE), which made a page of the area
++     * accessible with nothing mapped: the pager never heard of it, and Gran Turismo 6's
++     * database later read stale bytes there. 327 marks the area's pages as known to the
++     * guard, so a DMA there goes to the copy, which faults to the pager like any host
++     * access, and the page stays unmapped and inaccessible until the pager maps it. */
++    {   uint32_t rs = 0, re = 0;
++        sys_mmapper_reservation_bounds(g_area, &rs, &re);
++        CHECK(dma_known(rs) && dma_known(g_area + 0x20000) && dma_known(re - 1),
++              "0070: 327 marks every page of the area (0x%08X-0x%08X) as known to the SPU DMA guard", rs, re);
++        CHECK(!dma_known(re) && !dma_known(rs - 1), "0070: and not the pages around it");
++        CHECK(ps3_pf_page_unmapped(g_area + 0x20000), "0070: its pages stay unmapped");
++    }
+     CHECK((uint32_t)recover(7) == CELL_EINVAL, "57 for a thread not on a page fault is EINVAL");
+ 
+     pthread_t tp, tg;

@@ -1,0 +1,36 @@
+{
+  "_comment": "The Garage and its full-screen car view (night 2 Item 1, D126): from a save whose My Home opens with the gift box, the owner's save of November 2026. Use with --play on a hand clone (cp -c -R play-owner play-m5-carcheck-<stamp>; --clone never copies the owner's save, ruling M48; delete the clone after). Cross at 2,400 skips the movie; Cross at 3,300 closes the gift box; Left into the list, Up to Garage, Cross (the Garage from about 4,200, about 6 presents a second); three single Down taps to Gallery View and Cross (full-screen car view from about 4,800); Circle out to My Home by about 5,800. Flip-clocked, silent.",
+  "pad_clock": "flips",
+  "presses": [
+    "2400:cross"
+  ],
+  "holds": [
+    "3300+5:cross",
+    "3450+4:left",
+    "3550+4:up",
+    "3650+4:up",
+    "3750+4:up",
+    "3850+4:up",
+    "3950+4:up",
+    "4100+5:cross",
+    "4500+1:down",
+    "4560+1:down",
+    "4620+1:down",
+    "4720+2:cross",
+    "5300+2:circle",
+    "5500+2:circle",
+    "5700+2:circle"
+  ],
+  "sticks": [],
+  "windows": {
+    "garage": [
+      4300,
+      4600
+    ],
+    "car_view": [
+      4800,
+      5200
+    ]
+  },
+  "stop_after_presents": 5900
+}

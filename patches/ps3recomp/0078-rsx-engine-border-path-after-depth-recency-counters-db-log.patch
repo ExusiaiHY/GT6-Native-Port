@@ -1,0 +1,309 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] rsx engine: border textures after the depth paths, with the
+ region read's recency rule; counters; a display-buffer take log
+
+Upstream: not yet submitted; written to be upstreamed (generic, no title names
+in the code paths)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0077)
+
+What (re-review of 0077):
+- The border-texture branch (0077) ran before the depth-buffer lookup, so a
+  depth texture with SET_TEXTURE_FORMAT bit 3 clear read guest memory the
+  engine never wrote instead of the live depth (z, c, g). It now runs after
+  the depth paths; a depth texture keeps them whatever its border bit.
+- The branch stored any containing colour surface. It now keeps the region
+  read's rule (i): a surface is stored only when it was drawn this frame or
+  the last and not stored since; otherwise guest memory is the source (G), so
+  an old surface can no longer overwrite newer bytes. The store covers only
+  the surface rows under the texture (its span at the surface pitch), and
+  only for a linear texture; the display-buffer take happens once, inside the
+  store (no double count).
+- Counters on the surface-reads line: border-texture binds, binds that stored
+  surface rows first and their bytes, and binds left to guest memory.
+- PS3RECOMP_ENG_DB_LOG=<n> (diagnostic, off by default): the first n
+  display-buffer takes and presents with the buffer's SPU PUT count, the PUTs
+  since its previous present, how long ago its last PUT landed, and whether
+  the present took its memory. The engine keeps the host time of the last
+  PUT into each display buffer (one clock read per such PUT).
+
+Test: tools/test_color_feedback_engine.py (119 checks): the B store is
+counted and covers only the texture's rows; a border texture at a fresh
+surface's own address is stored and read (B); a stale containing surface is
+not stored over newer guest bytes (G). tools/test_depth24_rounding.py (new
+runner for libs/video/tests/test_depth24_rounding.c): the depth packing cases
+again with bit 3 clear on the depth texture; 112 checks fail on 0077.
+---
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 502297f9..0a3deb99 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -222,6 +222,7 @@ static struct {
+      * already holds what it drew (in_step), or the copy failed. */
+     u64 reads_s, reads_i, reads_i_stale, reads_i_in_step, reads_i_failed;
+     u64 reads_cube;         /* cube maps made of six colour surfaces (C)  */
++    u64 reads_b, reads_b_stored, reads_b_guest, reads_b_bytes; /* border textures (B/G, D115) */
+     u64 reads_db, reads_db_taken; /* S/s/i reads of a display buffer; with guest writes taken */
+     u64 stores_db, stores_db_taken; /* stores of a display buffer to guest memory; ditto */
+     u64 surfaces_shared;    /* surfaces made beside another format's (D94) */
+@@ -1182,6 +1183,25 @@ static void eng_guest_wrote_slot(u32 slot, u32 location, u32 offset, u32 pitch,
+  * knew the memory is a change too. Written by SPU threads, read here. */
+ static struct { u32 ea_lo, ea_hi; } s_db_range[8];
+ static u32 s_db_puts[8];
++static u64 s_db_last_put_ns[8];   /* host time of the last PUT into each */
++
++static u64 eng_now_ns(void)
++{
++    struct timespec ts;
++    timespec_get(&ts, TIME_UTC);
++    return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
++}
++
++/* PS3RECOMP_ENG_DB_LOG=<n>: the first n display-buffer takes and presents,
++ * one stderr line each, with the buffer's PUT count, the PUTs since that
++ * buffer's previous present and how long ago its last PUT landed: whether a
++ * take or a present falls while an SPU is still putting a picture (D115). */
++static int eng_db_log(void)
++{
++    static int left = -1;
++    if (left < 0) { const char* e = getenv("PS3RECOMP_ENG_DB_LOG"); left = e ? atoi(e) : 0; }
++    return left > 0 ? left-- : 0;
++}
+ 
+ extern void (*g_gcm_spu_put_observer)(u32 ea, u32 size);
+ 
+@@ -1191,7 +1211,10 @@ static void eng_note_spu_put(u32 ea, u32 size)
+         const u32 lo = __atomic_load_n(&s_db_range[i].ea_lo, __ATOMIC_RELAXED);
+         const u32 hi = __atomic_load_n(&s_db_range[i].ea_hi, __ATOMIC_RELAXED);
+         if (hi > lo && ea < hi && ea + size > lo)
++        {
++            __atomic_store_n(&s_db_last_put_ns[i], eng_now_ns(), __ATOMIC_RELAXED);
+             __atomic_add_fetch(&s_db_puts[i], 1u, __ATOMIC_RELEASE);
++        }
+     }
+ }
+ 
+@@ -1258,6 +1281,12 @@ static int eng_take_guest_writes(u32 slot)
+     s->put_seen = puts;
+     s->guest_tagged = 1;
+     if (!changed) return 0;
++    if (eng_db_log()) {
++        const u32 bi = (u32)(d - g.display_buffers);
++        const u64 last = __atomic_load_n(&s_db_last_put_ns[bi], __ATOMIC_RELAXED);
++        fprintf(stderr, "[db] take frame %u buffer %u puts %u last-put %lld us ago\n", g.frames, bi,
++                puts, last ? (long long)((eng_now_ns() - last) / 1000u) : -1ll);
++    }
+     { static u32 logs = 0; if (PS3_LOG_FIRST(logs, 8))
+         fprintf(stderr, "[rsx engine] guest memory of display buffer 0x%08X changed outside"
+                         " the engine: %ux%u taken into its surface\n", s->offset, w, h); }
+@@ -3110,26 +3139,6 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+             for (u32 k = 0; k < n_targets; k++) if (target_slots[k] == at) own = 1;
+             if (!own) sampled = (int)at;
+         }
+-        /* A border texture (FORMAT bit 3 clear) keeps its image one or four
+-         * texels in from its address (RSX_TEX_LAYOUT_BORDER), and a cube's
+-         * faces at the padded stride; the surface paths below read a surface
+-         * from its top-left and gather cube faces at the plain stride. So it
+-         * is always decoded from guest memory with the border layout, after
+-         * the colour surface at or round its address is stored there (D114);
+-         * a surface that cannot be stored leaves guest memory as it is. */
+-        if (t.border_texels && !compressed && !(t.dimension == 3 && !t.cubemap)) {
+-            int src = sampled;
+-            if (src < 0 && !own) { u32 rx = 0, ry = 0; src = eng_surface_containing(&t, &rx, &ry); }
+-            if (src >= 0) {
+-                eng_take_guest_writes_for_read((u32)src);
+-                if (!eng_surface_to_guest((u32)src)) src = -1;
+-            }
+-            textures[u] = eng_texture_slot(t.location, t.offset, t.format | RSX_TEX_LAYOUT_BORDER,
+-                                           t.width, t.height, t.mipmaps, t.pitch,
+-                                           (int)t.cubemap, t.remap & 0xFFFFu, 1u);
+-            s_bind_src[u] = src >= 0 ? 'B' : 'G';
+-            continue;
+-        }
+         /* The depth at this address, when it was written after any colour
+          * there: a depth-only pass names its zeta as a colour target too. */
+         int zsrc = -1;
+@@ -3161,6 +3170,45 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+                 continue;
+             }
+         }
++        /* A border texture (FORMAT bit 3 clear) keeps its image one or four
++         * texels in from its address (RSX_TEX_LAYOUT_BORDER), and a cube's
++         * faces at the padded stride; the colour surface paths below read a
++         * surface from its top-left and gather cube faces at the plain stride.
++         * So, after the depth paths above (a depth texture keeps its own,
++         * D115), it is decoded from guest memory with the border layout. A
++         * linear one at or inside a colour surface drawn this frame or the
++         * last and not yet stored first has that surface's rows under the
++         * texture stored to guest memory (B); an older surface, or one that
++         * was stored since, leaves guest memory as the source (G), as the
++         * region read (i) does (D114, D115). */
++        if (t.border_texels && !compressed && !(t.dimension == 3 && !t.cubemap)) {
++            const u32 layout_fmt = t.format | RSX_TEX_LAYOUT_BORDER;
++            int src = sampled;
++            if (src < 0 && !own) { u32 rx = 0, ry = 0; src = eng_surface_containing(&t, &rx, &ry); }
++            g.reads_b++;
++            if (src >= 0) {
++                eng_surface* bs = &g.surfaces[src];
++                const u32 pitch = bs->pitch;
++                const u32 span = eng_texture_span(layout_fmt, t.width, t.height, t.mipmaps, t.pitch,
++                                                  (int)t.cubemap);
++                if (!bs->color_serial || g.frames - bs->write_frame > ENG_REGION_RECENT_FRAMES ||
++                    !bs->guest_dirty || !(t.format & 0x20u) || !pitch || !span) {
++                    g.reads_b_guest++;
++                    src = -1;
++                } else {
++                    const u32 rows = (span + pitch - 1u) / pitch;
++                    rsx_draw_engine_guest_read(t.location, t.offset, pitch, pitch / 4u, rows);
++                    eng_textures_touch(t.location, t.offset, rows * pitch);
++                    g.reads_b_stored++;
++                    g.reads_b_bytes += (u64)rows * pitch;
++                }
++            }
++            textures[u] = eng_texture_slot(t.location, t.offset, layout_fmt,
++                                           t.width, t.height, t.mipmaps, t.pitch,
++                                           (int)t.cubemap, t.remap & 0xFFFFu, 1u);
++            s_bind_src[u] = src >= 0 ? 'B' : 'G';
++            continue;
++        }
+         s_bind_src[u] = '?';
+         if (own && zsrc < 0 && g.be->color_snapshot) {
+             eng_surface* s = &g.surfaces[surface_at];
+@@ -4229,12 +4277,15 @@ static void eng_surface_reads_log(void)
+ {
+     fprintf(stderr, "[rsx engine] surface reads after %u frames: s %llu i %llu,"
+                     " i to guest memory: stale %llu in_step %llu failed %llu, cube %llu,"
+-                    " display buffer %llu taken %llu, stores %llu taken %llu\n",
++                    " display buffer %llu taken %llu, stores %llu taken %llu,"
++                    " border %llu stored %llu bytes %llu guest %llu\n",
+             g.frames, (unsigned long long)g.reads_s, (unsigned long long)g.reads_i,
+             (unsigned long long)g.reads_i_stale, (unsigned long long)g.reads_i_in_step,
+             (unsigned long long)g.reads_i_failed, (unsigned long long)g.reads_cube,
+             (unsigned long long)g.reads_db, (unsigned long long)g.reads_db_taken,
+-            (unsigned long long)g.stores_db, (unsigned long long)g.stores_db_taken);
++            (unsigned long long)g.stores_db, (unsigned long long)g.stores_db_taken,
++            (unsigned long long)g.reads_b, (unsigned long long)g.reads_b_stored,
++            (unsigned long long)g.reads_b_bytes, (unsigned long long)g.reads_b_guest);
+     fprintf(stderr, "[rsx engine] draws dropped after %u frames: fetch %llu mixed %llu"
+                     " topology %llu empty %llu target %llu pipeline %llu texture %llu,"
+                     " pipelines %u, memory %llu, shared surfaces %llu, stale siblings %llu\n",
+@@ -4251,8 +4302,19 @@ static void eng_present(u32 buffer_id)
+     int pitch_mismatch = 0;
+     const u32 target = eng_present_surface(buffer_id, &pitch_mismatch);
+     if (target == ENG_INVALID) return;
+-    eng_take_guest_writes(target);
++    const int took = eng_take_guest_writes(target);
+     g.surfaces[target].last_use = g.frames;
++    { const eng_display_buffer* pd = eng_display_buffer_at(&g.surfaces[target]);
++      if (pd && eng_db_log()) {
++          static u32 s_at_present[8];
++          const u32 bi = (u32)(pd - g.display_buffers);
++          const u32 puts = eng_db_puts(pd);
++          const u64 last = __atomic_load_n(&s_db_last_put_ns[bi], __ATOMIC_RELAXED);
++          fprintf(stderr, "[db] present frame %u buffer %u puts %u (+%u) last-put %lld us ago%s\n",
++                  g.frames, bi, puts, puts - s_at_present[bi],
++                  last ? (long long)((eng_now_ns() - last) / 1000u) : -1ll, took ? " took" : "");
++          s_at_present[bi] = puts;
++      } }
+     if (getenv("PS3RECOMP_METAL_FRAME_DUMP") && g.frames % 120 == 0) {
+         u32 current = eng_current_surface();
+         fprintf(stderr, "[rsx capture] frame=%u buffer=%u selected=%u current=%u draws=%u surfaces=%u\n",
+diff --git a/libs/video/tests/test_color_feedback_engine.c b/libs/video/tests/test_color_feedback_engine.c
+index 74697960..31be09b7 100644
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -165,7 +165,18 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+   m(M_TEX_UNIT+0x00,0xC8000);m(M_TEX_UNIT+4,1|(3<<4)|(0xA5<<8)|(1<<16));m(M_TEX_UNIT+0x18,(4<<16)|4);m(0x1840,(2u<<20)|16);draw_triangle();
+   T(tex_layout_flag(0xC8000)==0,"a volume with bit 3 clear keeps the plain layout");
+   m(M_TEX_UNIT+0x00,0xD0000);m(M_TEX_UNIT+4,1|(2<<4)|(0xA5<<8)|(1<<16));m(M_TEX_UNIT+0x18,(4<<16)|4);m(0x1840,24);draw_triangle();
+-  T(s_bind_src[0]=='G'&&tex_layout_flag(0xD0000)==1,"a border texture in plain memory is a guest upload with the border layout");down();}
++  T(s_bind_src[0]=='G'&&tex_layout_flag(0xD0000)==1,"a border texture in plain memory is a guest upload with the border layout");
++  T(g.reads_b_stored==1&&g.reads_b_bytes==(u64)((34*1024+0+1023)/1024)*1024,"the B store is counted, only the texture's rows");down();}
++ /* D115: the B store keeps the recency rule of the region read (i): a containing surface not
++  * drawn this frame or the last is not stored over guest memory, which keeps newer bytes; a
++  * border texture exactly at a fresh surface's address is stored and read too. */
++ {up();draw_triangle();m(M_COLOR_A_OFFSET,0x90000);draw_triangle();
++  m(M_TEX_UNIT+0x00,0x40000);m(M_TEX_UNIT+4,1|(2<<4)|(0xA5<<8)|(1<<16));m(M_TEX_UNIT+0x18,(64<<16)|32);m(0x1840,1024);draw_triangle();
++  T(s_bind_src[0]=='B'&&g.reads_b_stored==1,"a border texture at a fresh surface's own address is stored and read (B)");
++  rsx_draw_engine_present();draw_triangle();rsx_draw_engine_present();draw_triangle();rsx_draw_engine_present();
++  memset(vm_base+GUEST_LOCAL_EA+0x40000u+5u*1024u,0x5C,64);
++  m(M_TEX_UNIT+0x00,0x40000+4*1024);draw_triangle();
++  T(s_bind_src[0]=='G'&&g.reads_b_guest>=1&&vm_base[GUEST_LOCAL_EA+0x40000u+5u*1024u+8u]==0x5C,"a stale containing surface is not stored over newer guest bytes (G)");down();}
+ #define PUT(ea,n) do{if(g_gcm_spu_put_observer)g_gcm_spu_put_observer((ea),(n));}while(0)
+  /* An SPU PUT into a display buffer is a write even when it carries the bytes already there
+   * (D113): GT6's SPU puts the same paused picture every frame while the RSX draws the
+diff --git a/libs/video/tests/test_depth24_rounding.c b/libs/video/tests/test_depth24_rounding.c
+index 416a6cd8..fef9583e 100644
+--- a/libs/video/tests/test_depth24_rounding.c
++++ b/libs/video/tests/test_depth24_rounding.c
+@@ -62,7 +62,9 @@ static void check_upload(u32 bpp)
+     }
+     CHECK(ok,"depth%u texture upload decodes the newly stored guest bytes",bpp==4?24:16);
+ }
+-static void packing_case(u32 bpp)
++/* border_texture: the texture's FORMAT word has bit 3 clear (BORDER_TEXTURE). A depth
++ * texture keeps its depth paths either way (D115: 0077 had sent it to guest memory). */
++static void packing_case(u32 bpp, int border_texture)
+ {
+     rsx_draw_backend be=g_stub_backend;be.depth_readback=varied_depth;be.texture_create=capture_create;be.texture_upload=capture_upload;
+     memset(&stub,0,sizeof stub);rsx_draw_engine_set_backend(&be);
+@@ -73,7 +75,8 @@ static void packing_case(u32 bpp)
+     m(M_ZETA_OFFSET,ZETA_OFFSET);m(M_ZETA_PITCH,PACK_PITCH);m(M_COLOR_A_OFFSET,0x90000u);
+     u8* guest=vm_base+GUEST_LOCAL_EA+ZETA_OFFSET;memset(guest-16,0xA6,PACK_PITCH*3+16);
+     bind_texture_unit(RSX_LOCATION_LOCAL,ZETA_OFFSET);m(M_TEX_UNIT+0x18,(PACK_W<<16)|PACK_H);m(0x1840,PACK_PITCH);
+-    if(bpp==2)m(M_TEX_UNIT+0x04,1u|(1u<<3)|(2u<<4)|(0xB2u<<8)|(1u<<16));
++    if(bpp==2)m(M_TEX_UNIT+0x04,1u|(border_texture?0u:(1u<<3))|(2u<<4)|(0xB2u<<8)|(1u<<16));
++    else if(border_texture)m(M_TEX_UNIT+0x04,1u|(2u<<4)|((0x85u|0x20u)<<8)|(1u<<16));
+     changed=0;draw_triangle();const u32 cached=stub.bound_tex[0];
+     CHECK(cached && stub.n_depth_readback==0,"alias texture is cached before any depth write");
+     for(int pass=0;pass<2;pass++){
+@@ -96,6 +99,6 @@ int main(void)
+     vm_base=calloc(1,GUEST_BYTES);if(!vm_base)return 1;ppu_vm_size=GUEST_BYTES;
+     for(u32 i=0;i<12;i++){u8* p=vm_base+VTX_OFFSET+i*4;p[0]=0x3F;p[1]=0x80;}
+     samples[0]=1;samples[1]=nextafterf(1,0);samples[2]=nextafterf(samples[1],0);samples[3]=.5f;samples[4]=0;samples[5]=NAN;samples[6]=-.25f;samples[7]=1.25f;samples[8]=INFINITY;samples[9]=-INFINITY;samples[10]=.75f;samples[11]=.25f;
+-    packing_case(4);packing_case(2);free(vm_base);
++    packing_case(4,0);packing_case(2,0);packing_case(4,1);packing_case(2,1);free(vm_base);
+     printf("depth packing: %d failures\n",g_failures);return g_failures?1:0;
+ }
+diff --git a/tools/test_depth24_rounding.py b/tools/test_depth24_rounding.py
+new file mode 100755
+index 00000000..ca58d101
+--- /dev/null
++++ b/tools/test_depth24_rounding.py
+@@ -0,0 +1,36 @@
++#!/usr/bin/env python3
++"""Depth targets stored to guest memory and read back as textures (D115).
++
++Builds libs/video/tests/test_depth24_rounding.c (which compiles the draw engine in through
++test_rsx_draw_engine.c) and runs it: DEPTH24_D8 and DEPTH16 values are stored big-endian
++with literal expected bytes, the cache refreshes on a new depth write, and a depth texture
++whose SET_TEXTURE_FORMAT bit 3 is clear (BORDER_TEXTURE) keeps the depth paths.
++
++Usage:
++    python3 tools/test_depth24_rounding.py
++"""
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++
++
++def main():
++    if os.name == "nt":
++        print("SKIP: neutral C fixture requires the POSIX toolchain; run on macOS/Linux")
++        return 0
++    root = Path(__file__).resolve().parents[1]
++    sources = ["tests/test_depth24_rounding.c", "rsx_draw_engine.c", "rsx_dispatch.c", "rsx_vertex_compact.c",
++               "rsx_texture_layout.c", "rsx_vp_decompiler.c", "rsx_fp_decompiler.c"]
++    with tempfile.TemporaryDirectory(prefix="rsx-depth24-") as directory:
++        binary = Path(directory) / "test_depth24_rounding"
++        subprocess.run([os.environ.get("CC", "cc"), "-std=gnu17", "-w", "-Iinclude",
++                        "-Ilibs/video", "-Ilibs/video/tests", "-o", str(binary),
++                        *["libs/video/" + s for s in sources], "-lm"], cwd=root, check=True)
++        r = subprocess.run([str(binary)], cwd=root, capture_output=True, text=True)
++        print("\n".join(l for l in r.stdout.splitlines() if not l.startswith("[rsx")))
++        return r.returncode
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())

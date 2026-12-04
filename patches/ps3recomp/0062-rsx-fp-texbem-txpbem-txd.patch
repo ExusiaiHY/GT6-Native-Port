@@ -1,0 +1,179 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] RSX fragment programs: TEXBEM, TXPBEM and TXD fetches
+
+Upstream: not yet submitted; written to be upstreamed (generic)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0061)
+
+What: the fragment decompiler had no case for three texture fetches.
+TEXBEM (0x33) and TXPBEM (0x34) fell to the default case, which emits a
+TODO comment and writes nothing, so the fetch left its destination as it
+was; on a unit with gamma or sign expansion the program was refused (a
+logged "gamma fetch opcode 51 unsupported") and every draw through it
+dropped. TXD (0x19) likewise wrote nothing. Gran Turismo 6's scene
+shaders fetch through TEXBEM, which is one cause of its drive drawing
+flat and dark.
+Now TEXBEM / TXPBEM compute the bump-environment coordinate
+x2d = src0.xyxy + src1.xxxx * src2.xzxz + src1.yyyy * src2.ywyw into a
+temporary and then fetch exactly as TEX / TXP do with it (gamma and sign
+expansion included). TXD is SampleGrad with src1 / src2 as the
+derivatives, with gamma and expansion. A depth-comparison unit fetched by
+these is still refused, as before.
+Reference: RPCS3's FragmentProgramDecompiler TEXBEM/TXPBEM/TXD handling,
+behaviour only; no emulator code.
+Tests: libs/video/tests/test_fp_decompiler.c: TEXBEM's coordinate and
+sample, TXPBEM's projective sample, TEXBEM on a gamma unit and on a
+biased unit, TXD's gradient sample (8 checks failed before, with the same
+log lines GT6's runs print).
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index 1c222e3..2053d51 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -819,6 +819,25 @@ static int rsx_fp_decompile_internal(
+         if (has_k)
+             constant_slot++;
+ 
++        /* TEXBEM / TXPBEM: the bump-environment transform of the coordinate,
++         * x2d = src0.xyxy + src1.xxxx * src2.xzxz + src1.yyyy * src2.ywyw,
++         * then an ordinary TEX / TXP with x2d as its coordinate, gamma and
++         * sign expansion included (RPCS3 FragmentProgramDecompiler's TEXBEM
++         * and TXPBEM, behaviour only). Gran Turismo 6's scene shaders fetch
++         * through TEXBEM: unhandled, the fetch wrote nothing and the world
++         * drew flat, and on a gamma unit the program was refused and its
++         * draws dropped. A depth-comparison unit is still refused above. */
++        if (!is_branch && (opcode == OP_TEXBEM || opcode == OP_TXPBEM)) {
++            char x2d[1100];
++            const int length = snprintf(x2d, sizeof x2d,
++                "    float4 _rsx_x2d%d = (%s).xyxy + (%s).xxxx * (%s).xzxz + (%s).yyyy * (%s).ywyw;\n",
++                count, a, b, c, b, c);
++            if (length < 0 || (size_t)length >= sizeof x2d) return -1;
++            out_puts(&o, x2d);
++            snprintf(a, sizeof a, "_rsx_x2d%d", count);
++            opcode = opcode == OP_TEXBEM ? OP_TEX : OP_TXP;
++        }
++
+         /* Flow control: SRC1.branch set, and OPDEST's opcode field selects
+          * BRK/CAL/IFE/LOOP/REP/RET (RPCS3 RSXFragmentProgram.h, 0x40..0x45).
+          * IFE carries the else and end addresses in SRC1/SRC2 [0:30] as word
+@@ -876,14 +895,6 @@ static int rsx_fp_decompile_internal(
+             continue;
+         }
+ 
+-        if (gamma_masks && gamma_masks[tex_unit] && !(w0 & (1u << 21)) &&
+-            (opcode == OP_TXD || opcode == OP_TEXBEM || opcode == OP_TXPBEM)) {
+-            static u32 reported;
+-            if (PS3_LOG_FIRST(reported, 32))
+-                fprintf(stderr, "[RSX fp] gamma fetch opcode %u unsupported on unit %u\n", opcode, tex_unit);
+-            return -1;
+-        }
+-
+         if (dbg_here && !dbg_done && dbg_count == (u32)dbg_n) {
+             /* "h1" -> (h[1]), "h1.wwww" -> (h[1]).wwww */
+             const char* dot = strchr(dbg_reg, '.');
+@@ -1019,6 +1030,18 @@ static int rsx_fp_decompile_internal(
+                      cube ? "xyz" : "xy", b);
+             break;
+         }
++        case OP_TXD: {
++            /* Gradient fetch: src1 is d/dx and src2 d/dy of the coordinate
++             * (RPCS3 TEXTURE_SAMPLE_GRAD, behaviour only). */
++            const int cube = (tex_sep_mask >> tex_unit) & 1u;   /* cube or volume: xyz */
++            const char* sw = cube ? "xyz" : "xy";
++            char tn[32];
++            snprintf(tn, sizeof(tn), tex_sep_mask ? "rsx_tex%u" : "rsx_tex[%u]", tex_unit);
++            const int length = snprintf(rhs, sizeof(rhs), "%s.SampleGrad(rsx_samp[%u], (%s).%s, (%s).%s, (%s).%s)",
++                                        tn, tex_unit, a, sw, b, sw, c, sw);
++            if (length < 0 || (size_t)length >= sizeof rhs) return -1;
++            break;
++        }
+         case OP_KIL:
+             /* Fragment kill. Predicated by the same exec_if condition as any
+              * other instruction (RPCS3 FragmentProgramDecompiler case
+@@ -1053,7 +1076,8 @@ static int rsx_fp_decompile_internal(
+         }
+ 
+         if (gamma_masks && gamma_masks[tex_unit] && !(w0 & (1u << 21)) &&
+-            (opcode == OP_TEX || opcode == OP_TXP || opcode == OP_TXB || opcode == OP_TXL)) {
++            (opcode == OP_TEX || opcode == OP_TXP || opcode == OP_TXB || opcode == OP_TXL ||
++             opcode == OP_TXD)) {
+             char sample[sizeof rhs]; memcpy(sample, rhs, sizeof sample);
+             const int length = snprintf(rhs, sizeof rhs, "_rsx_gamma_input(%s, %uu)",
+                                         sample, gamma_masks[tex_unit] & 15u);
+@@ -1068,7 +1092,8 @@ static int rsx_fp_decompile_internal(
+          * A comparison fetch has nothing to expand. */
+         if (((w0 & (1u << 21)) || (expand_masks && expand_masks[tex_unit])) &&
+             !(shadow && shadow[tex_unit].enabled) &&
+-            (opcode == OP_TEX || opcode == OP_TXP || opcode == OP_TXB || opcode == OP_TXL)) {
++            (opcode == OP_TEX || opcode == OP_TXP || opcode == OP_TXB || opcode == OP_TXL ||
++             opcode == OP_TXD)) {
+             const int bx2 = (w0 & (1u << 21)) != 0;
+             u32 mask = bx2 ? 15u : (expand_masks[tex_unit] & 0x1Fu);
+             if (!bx2 && gamma_masks) mask &= ~(gamma_masks[tex_unit] & 15u);
+@@ -1078,12 +1103,6 @@ static int rsx_fp_decompile_internal(
+                                             sample, mask, bx2 ? "true" : "false");
+                 if (length < 0 || (size_t)length >= sizeof rhs) return -1;
+             }
+-        } else if (((w0 & (1u << 21)) || (expand_masks && expand_masks[tex_unit])) &&
+-                   (opcode == OP_TXD || opcode == OP_TEXBEM || opcode == OP_TXPBEM)) {
+-            static u32 reported;
+-            if (PS3_LOG_FIRST(reported, 32))
+-                fprintf(stderr, "[RSX fp] sign-expand fetch opcode %u unsupported on unit %u (read unexpanded)\n",
+-                        opcode, tex_unit);
+         }
+ 
+         int has_dest = !(w0 & FP_OUT_NONE);
+diff --git a/libs/video/tests/test_fp_decompiler.c b/libs/video/tests/test_fp_decompiler.c
+index 3c2628f..bfd678e 100644
+--- a/libs/video/tests/test_fp_decompiler.c
++++ b/libs/video/tests/test_fp_decompiler.c
+@@ -190,6 +190,50 @@ int main(void)
+         check("tex_coord",  hlsl, "input.tc0");
+     }
+ 
++    /* TEXBEM / TXPBEM (0x33 / 0x34): the bump-environment transform of the
++     * coordinate, x2d = src0.xyxy + src1.xxxx * src2.xzxz + src1.yyyy *
++     * src2.ywyw, then an ordinary TEX / TXP with it (RPCS3's
++     * FragmentProgramDecompiler, behaviour only). Gran Turismo 6's scene
++     * shaders fetch through TEXBEM; unhandled, the fetch wrote nothing, and
++     * with gamma on the unit the whole program was refused and its draws
++     * dropped. TXD (0x19) is a gradient fetch, src1 and src2 being d/dx and
++     * d/dy. */
++    {
++        u8 prog[16];
++        put_word(prog + 0, OPC(0x33) | OUTMASK_ALL | INSRC(4) | TEXU(2) | END); /* TEXBEM r0, TC0, r1, r2 */
++        put_word(prog + 4, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
++        put_word(prog + 8, T_TEMP | REG(1) | SWZ_IDENT);
++        put_word(prog + 12, T_TEMP | REG(2) | SWZ_IDENT);
++        check_true("texbem_ok", rsx_fp_decompile(prog, sizeof prog, CTRL_32BIT, hlsl, sizeof hlsl) > 0);
++        check("texbem_x2d", hlsl, "float4 _rsx_x2d1 = ((input.tc0).xyzw).xyxy + ((r[1]).xyzw).xxxx * "
++                                  "((r[2]).xyzw).xzxz + ((r[1]).xyzw).yyyy * ((r[2]).xyzw).ywyw;");
++        check("texbem_sample", hlsl, "rsx_tex[2].Sample(rsx_samp[2], (_rsx_x2d1).xy)");
++        check_absent("texbem_not_todo", hlsl, "unhandled FP opcode");
++
++        put_word(prog + 0, OPC(0x34) | OUTMASK_ALL | INSRC(4) | TEXU(2) | END); /* TXPBEM */
++        rsx_fp_decompile(prog, sizeof prog, CTRL_32BIT, hlsl, sizeof hlsl);
++        check("txpbem_sample", hlsl, "rsx_tex[2].Sample(rsx_samp[2], (_rsx_x2d1).xy / (_rsx_x2d1).w)");
++
++        /* Gamma on the unit: the fetch is decoded, not refused. */
++        u8 gamma[16] = {0}; gamma[2] = 0x7;
++        u32 nk = 0;
++        put_word(prog + 0, OPC(0x33) | OUTMASK_ALL | INSRC(4) | TEXU(2) | END);
++        check_true("texbem_gamma_ok", rsx_fp_decompile_buffered_shadow_color_expand_ex(
++            prog, sizeof prog, CTRL_32BIT, 0, NULL, gamma, NULL, hlsl, sizeof hlsl, &nk) > 0);
++        check("texbem_gamma", hlsl, "_rsx_gamma_input(rsx_tex[2].Sample(rsx_samp[2], (_rsx_x2d1).xy), 7u)");
++
++        /* A biased unit: the fetch is re-centred like a TEX. */
++        u8 expand[16] = {0}; expand[2] = 0x7;
++        rsx_fp_decompile_buffered_shadow_color_expand_ex(prog, sizeof prog, CTRL_32BIT, 0, NULL, NULL,
++                                                         expand, hlsl, sizeof hlsl, &nk);
++        check("texbem_expand", hlsl, "_rsx_expand_input(rsx_tex[2].Sample(rsx_samp[2], (_rsx_x2d1).xy), 7u, false)");
++
++        put_word(prog + 0, OPC(0x19) | OUTMASK_ALL | INSRC(4) | TEXU(1) | END); /* TXD r0, TC0, r1, r2 */
++        check_true("txd_ok", rsx_fp_decompile(prog, sizeof prog, CTRL_32BIT, hlsl, sizeof hlsl) > 0);
++        check("txd_sample", hlsl, "rsx_tex[1].SampleGrad(rsx_samp[1], ((input.tc0).xyzw).xy, "
++                                  "((r[1]).xyzw).xy, ((r[2]).xyzw).xy)");
++    }
++
+     /* Test 5: negate + abs on a source (MOV r0, -|r1|). */
+     {
+         u8 prog[16];

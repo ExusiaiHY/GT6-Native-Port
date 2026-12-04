@@ -1,0 +1,147 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] Metal backend: color_target_write, so guest pixels reach a
+ colour target
+
+Upstream: not yet submitted; written to be upstreamed (generic)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0059)
+
+What: the draw engine pushes pixels the guest put into a colour target
+outside any draw (an NV3089 transfer's destination, and since 0059 a
+display buffer written by the CPU or an SPU) through the backend's
+optional color_target_write. The Vulkan backend has it; the Metal backend
+never did, so on macOS every such write was dropped without a word
+(rsx_draw_engine_guest_wrote and 0059's take return when it is NULL).
+The Metal backend now encodes and waits for the recorded commands, so the
+draws queued before the write land first, then writes the rows from the
+CPU with replaceRegion (colour targets are CPU-visible: their seed upload
+and eng_readback already rely on it). Multisampled, private-storage and
+non-RGBA8 targets, and rectangles past the target's edge, are refused.
+Cost: one GPU wait per write.
+Reference: Metal's MTLTexture replaceRegion; no emulator code.
+Tests: libs/video/tests/test_metal_color_target_write.m (new, with
+tools/test_metal_color_target_write.py): the backend advertises the call,
+a written rectangle reads back exactly, the pixels around it keep their
+seeded contents, and a rectangle past the edge is not written (the file
+did not build before: no such call).
+diff --git a/libs/video/rsx_metal_backend.m b/libs/video/rsx_metal_backend.m
+index 0c0443c..a571e32 100644
+--- a/libs/video/rsx_metal_backend.m
++++ b/libs/video/rsx_metal_backend.m
+@@ -4536,6 +4536,25 @@ static void eng_present_rect(void* user, u32 surface, u32 w, u32 h)
+     eng_series_present(s_eng_crop_tex);
+ }
+ 
++/* R,G,B,A rows the guest put into a colour target outside any draw (an
++ * NV3089 transfer's destination, or a display buffer written by the CPU or
++ * an SPU, D85). The draws queued before it must land first, so the recorded
++ * commands are encoded and waited for, then the rows are written from the
++ * CPU (colour targets are CPU-visible, as their seed upload and eng_readback
++ * already rely on); later draws are recorded after it. */
++static void eng_color_target_write(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
++                                   const void* rows, u32 row_bytes)
++{
++    id<MTLTexture> t = eng_obj(surface);
++    if (!t || !rows || !w || !h || !row_bytes || [t sampleCount] != 1 ||
++        [t textureType] != MTLTextureType2D || x + w > [t width] || y + h > [t height] ||
++        [t pixelFormat] != eng_pixel_format(RSX_BE_FMT_R8G8B8A8) ||
++        [t storageMode] == MTLStorageModePrivate) return;
++    eng_submit_and_wait(user, RSX_BE_FLUSH_GUEST_REFERENCE);
++    [t replaceRegion:MTLRegionMake2D(x, y, w, h) mipmapLevel:0
++           withBytes:rows bytesPerRow:row_bytes];
++}
++
+ static void eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
+                          void* out, u32 out_pitch)
+ {
+@@ -4618,6 +4637,7 @@ static const rsx_draw_backend s_engine_backend = {
+     .texture_upload_3d    = eng_texture_upload_3d,
+     .color_target_create  = eng_color_target_create,
+     .color_target_release = eng_obj_release,
++    .color_target_write   = eng_color_target_write,
+     .surface_view         = eng_surface_view,
+     .depth_target_create  = eng_depth_target_create,
+     .depth_target_release = eng_obj_release,
+diff --git a/libs/video/tests/test_metal_color_target_write.m b/libs/video/tests/test_metal_color_target_write.m
+new file mode 100644
+index 00000000..ec2808e2
+--- /dev/null
++++ b/libs/video/tests/test_metal_color_target_write.m
+@@ -0,0 +1,50 @@
++/* color_target_write on the Metal backend (D85): rows written into a rectangle
++ * of a colour target read back exactly, the pixels around the rectangle keep
++ * their seeded contents, and a rectangle past the target's edge is not written. No window or original game data.
++ * (tools/test_metal_color_target_write.py builds and runs it.) */
++#include "../rsx_metal_backend.m"
++#include <stdio.h>
++
++float cellAvconfExt_display_gamma(void) { return 1.0f; }
++void rsx_draw_engine_frame_counts(u32* draws, u32* clears) { *draws = 0; *clears = 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } } while (0)
++#define W 64u
++#define H 32u
++
++int main(void)
++{
++    @autoreleasepool {
++        s_dev = MTLCreateSystemDefaultDevice(); CHECK(s_dev != nil, "Metal device"); if (!s_dev) return 1;
++        s_queue = [s_dev newCommandQueue]; CHECK(eng_init(NULL, W, H) == 0, "backend helpers");
++        CHECK(s_engine_backend.color_target_write == eng_color_target_write,
++              "backend advertises color_target_write");
++        static u8 seed[W * H * 4];
++        memset(seed, 0x11, sizeof seed);
++        const u32 t = eng_color_target_create(NULL, RSX_BE_FMT_R8G8B8A8, W, H, seed, W * 4u);
++        CHECK(t != 0, "colour target");
++        u8 rows[16 * 8 * 4];
++        for (u32 i = 0; i < sizeof rows; i++) rows[i] = (u8)(i * 7u + 3u);
++        eng_color_target_write(NULL, t, 8, 4, 16, 8, rows, 16u * 4u);
++        static u8 back[W * H * 4];
++        eng_readback(NULL, t, 0, 0, W, H, back, W * 4u);
++        int inside = 1, outside = 1;
++        for (u32 y = 0; y < H; y++)
++            for (u32 x = 0; x < W; x++)
++                for (u32 c = 0; c < 4; c++) {
++                    const u8 v = back[(y * W + x) * 4u + c];
++                    if (x >= 8 && x < 24 && y >= 4 && y < 12)
++                        inside &= v == rows[((y - 4) * 16u + (x - 8)) * 4u + c];
++                    else
++                        outside &= v == 0x11;
++                }
++        CHECK(inside, "the written rectangle reads back exactly");
++        CHECK(outside, "the pixels around it keep their contents");
++        eng_color_target_write(NULL, t, W - 4, 0, 16, 8, rows, 16u * 4u);
++        eng_readback(NULL, t, 0, 0, W, H, back, W * 4u);
++        CHECK(back[(0 * W + (W - 1)) * 4u] == 0x11, "a rectangle past the target's edge is not written");
++    }
++    printf("metal color_target_write checks=%d failures=%d\n", checks, failures);
++    return failures ? 1 : 0;
++}
+diff --git a/tools/test_metal_color_target_write.py b/tools/test_metal_color_target_write.py
+new file mode 100644
+index 00000000..82eb7a8f
+--- /dev/null
++++ b/tools/test_metal_color_target_write.py
+@@ -0,0 +1,21 @@
++#!/usr/bin/env python3
++"""Check the Metal backend's color_target_write (D85): a rectangle written into a colour
++target reads back exactly and the pixels around it are kept."""
++import pathlib
++import platform
++import subprocess
++import tempfile
++ROOT = pathlib.Path(__file__).resolve().parents[1]
++if platform.system() != "Darwin":
++    print("SKIP: Metal requires macOS")
++    raise SystemExit(0)
++with tempfile.TemporaryDirectory(prefix="metal-color-target-write-") as tmp:
++    binary = pathlib.Path(tmp) / "test"
++    subprocess.run(["clang", "-fobjc-arc", "-Iinclude", "-Ilibs/video",
++                    "libs/video/tests/test_metal_color_target_write.m",
++                    "libs/video/rsx_texture_layout.c", "libs/video/rsx_shader_msl.cpp",
++                    "-lc++", "-Wl,-dead_strip",
++                    "-framework", "Metal", "-framework", "Cocoa",
++                    "-framework", "QuartzCore", "-o", str(binary)],
++                   cwd=ROOT, check=True, timeout=120)
++    subprocess.run([str(binary)], check=True, timeout=30)

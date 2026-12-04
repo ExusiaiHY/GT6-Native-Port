@@ -1,0 +1,880 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] GCM: NV0039 copies on an unbound subchannel 1; only NV4097
+ subchannels feed the 3D engine; surface siblings by recency
+
+Upstream: not yet submitted; written to be upstreamed (generic)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0066)
+
+What: (0) the FIFO walker handed subchannel 1 to the 3D engine. libgcm
+binds NV0039 (memory to memory) there in its start-up command buffer,
+which the HLE init does not write, so a title that keeps the default
+bindings sends cellGcmSetTransferData copies on subchannel 1 with no
+SET_OBJECT. Gran Turismo 6 does (about 350 local-to-local copies in its
+first 330 s); those copies never ran, and their parameters (0x030C to
+0x0328) landed in NV4097's alpha and blend registers. The walker now
+tracks SET_OBJECT per subchannel (handles 0x31337000 NV4097, 0x31337303
+NV0039); with no binding, subchannel 1 is NV0039 (GCM_SUBCH1_3D=1 keeps
+the old 3D reading for a title that binds NV4097 there unseen;
+GCM_SUBCH1_2D=1 hands it to the 2D path). NV0039_BUFFER_NOTIFY runs the
+copy: line length, line count, signed pitches, in and out strides 1-4,
+overlap through a buffer, a rendered source written back first and a
+destination inside an engine surface pushed into it; running totals on
+stderr ("[NV0039] N copies").
+(1) the 3D engine's register file takes only the methods of a subchannel
+bound to NV4097 (and driver methods 0xE000+). It took every subchannel's
+with the subchannel masked off, so every NV3089 blit and NV0039 copy
+rewrote ALPHA_TEST_ENABLE, ALPHA_FUNC/REF, BLEND_ENABLE, the blend
+factors and BLEND_COLOR. PS3RECOMP_ENG_2D_FEED=1 restores the old feed.
+(2) surface siblings (one per format at an address, 0066): a texture
+read takes the sibling of its own format only while it was written in
+the same frame as the newest write there or the one before; an older one
+is passed over for the newest and counted ("stale siblings" on the
+600-present drop line). A transfer may name the format it can use: a
+guest write pushed into a surface (guest_wrote, RGBA8 only) takes the
+RGBA8 sibling at a base though an FP16 one is newer, where it used to be
+refused.
+(3) a correction to 0066's header, which this patch cannot edit without
+changing the built patch set: 0066 fixed white-outs and torn tiles in the
+drive's driven frames (depth read as colour), not a black picture; the
+black frames were the tutorial-box frames, which are still open.
+(4) PS3RECOMP_ENG_WATCH=<lo>-<hi> (RSX offsets, diagnosis): the colour
+and depth targets bound over the range and the textures read from it,
+with what the engine holds there (up to 64 lines).
+(5) small: "alpha to one off" is logged when PS3RECOMP_ENG_ALPHA_TO_ONE=0;
+the Metal drop line names both causes (record cap, or a staging arena not
+allocated); the generator's multiple-target member text is one macro
+(FP_MRT_MEMBER) that the alpha-to-one and sRGB rewrites search by.
+Tests: test_gcm_nv0039.c (copy, overlap, strides, which subchannels feed
+the engine, SET_OBJECT on subchannel 1; 7 checks fail with the old
+routing), test_color_feedback_engine.c (preferred format at a base, the
+recent and stale same-format sibling, a format no sibling has),
+test_gcm_legacy_state_filter.c reads subchannel 1 as 3D explicitly.
+Reference: RPCS3's behaviour only, no code. Its register file is flat by
+(subchannel << 13 | method) with libgcm's default objects in it (NV0039
+on subchannel 1, handle 0x31337303), so subchannel 1 methods are NV0039's
+and 2D methods never reach NV4097 state; its NV0039_BUFFER_NOTIFY copies
+line by line with per-column strides 1-4 and handles overlap.
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 36862d2..b6b9f49 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1376,6 +1376,179 @@ static void nv3089_blit(void)
+                out_w, out_h, f, src, in_pitch, dst, dst_pitch, out_x, out_y); } }
+ }
+ 
++/* ---------------------------------------------------------------------------
++ * Subchannel bindings and NV0039 (memory to memory, "M2MF").
++ *
++ * A subchannel is a binding slot: SET_OBJECT (method 0) on it names the
++ * object its methods go to. libgcm's start-up binds NV4097 to 0, NV0039 to 1,
++ * NV3062 to 3, NV309E to 4, NV308A to 5 and NV3089 to 6; that is done in its
++ * initial command buffer, which the HLE init does not write, so a title that
++ * keeps those bindings never sends SET_OBJECT at all. Gran Turismo 6 is one:
++ * its cellGcmSetTransferData copies (the car's textures into RSX local
++ * memory) arrive on subchannel 1 with no binding. The walker used to hand
++ * subchannel 1 to the 3D engine (one title binds NV4097 there), so those
++ * copies never ran, their destination stayed zero, and their parameters
++ * (0x030C..0x0328) landed in NV4097's alpha and blend registers. Now a
++ * SET_OBJECT seen on a subchannel decides; with none, subchannel 1 is NV0039
++ * (GCM_SUBCH1_3D=1 restores the 3D reading; GCM_SUBCH1_2D=1 hands it to the
++ * 2D path, which logs it as unhandled).
++ * -----------------------------------------------------------------------*/
++enum { GCM_OBJ_3D = 0, GCM_OBJ_M2MF = 1, GCM_OBJ_2D = 2 };
++#define GCM_HANDLE_NV4097 0x31337000u
++#define GCM_HANDLE_NV0039 0x31337303u
++static u32 s_subch_handle[8];       /* last SET_OBJECT per subchannel, 0 = none seen */
++
++static void gcm_subch_bind(u32 subch, u32 handle)
++{
++    if (subch >= 8) return;
++    if (s_subch_handle[subch] != handle) {
++        static int n = 0;
++        if (PS3_LOG_FIRST(n, 16))
++            fprintf(stderr, "[cellGcmSys] subchannel %u bound to object 0x%08X\n", subch, handle);
++    }
++    s_subch_handle[subch] = handle;
++}
++
++static int gcm_subch_class(u32 subch)
++{
++    const u32 h = subch < 8 ? s_subch_handle[subch] : 0u;
++    if (h == GCM_HANDLE_NV4097) return GCM_OBJ_3D;
++    if (h == GCM_HANDLE_NV0039) return GCM_OBJ_M2MF;
++    if (subch == 0) return GCM_OBJ_3D;
++    if (subch == 1) {
++        static int s1 = -1;
++        if (s1 < 0) {
++            const char* a = getenv("GCM_SUBCH1_3D");
++            const char* b = getenv("GCM_SUBCH1_2D");
++            s1 = (a && atoi(a)) ? GCM_OBJ_3D : (b && atoi(b)) ? GCM_OBJ_2D : GCM_OBJ_M2MF;
++        }
++        return h ? GCM_OBJ_2D : s1;     /* another object's handle bound here: the 2D path */
++    }
++    return GCM_OBJ_2D;
++}
++
++/* The 3D engine's register file takes only the methods of a subchannel bound
++ * to NV4097. It used to take every subchannel's with the subchannel masked
++ * off, so each NV3089 blit (operation, clip, out point and size, steps at
++ * 0x0304..0x031C) and NV0039 copy rewrote ALPHA_TEST_ENABLE, ALPHA_FUNC/REF,
++ * BLEND_ENABLE, the blend factors and BLEND_COLOR, and a later draw that
++ * relied on its own earlier settings drew with those.
++ * PS3RECOMP_ENG_2D_FEED=1 restores the old feed. */
++static int gcm_engine_takes(u32 subch, u32 mfull)
++{
++    static int old = -1;
++    if (old < 0) { const char* e = getenv("PS3RECOMP_ENG_2D_FEED"); old = (e && atoi(e)) ? 1 : 0; }
++    if (old || mfull >= 0xE000u) return 1;      /* driver methods keep their subchannel bits */
++    return gcm_subch_class(subch) == GCM_OBJ_3D;
++}
++
++static struct {
++    u32 dma_in, dma_out;    /* 0x0184 / 0x0188: 0xFEED0001 main memory, else local */
++    u32 off_in, off_out;    /* 0x030C / 0x0310 */
++    s32 pitch_in, pitch_out;/* 0x0314 / 0x0318, signed */
++    u32 line_len, lines;    /* 0x031C bytes (columns) a line / 0x0320 lines */
++    u32 fmt;                /* 0x0324: (out stride << 8) | in stride */
++    u64 copies, bytes, refused;
++} s_nv0039 = { 0xFEED0001u, 0xFEED0000u };   /* libgcm's defaults: main in, local out */
++
++u64 gcm_nv0039_copies(void) { return s_nv0039.copies; }
++
++/* NV0039_BUFFER_NOTIFY (0x0328): run the copy. `lines` lines of `line_len`
++ * columns; a column is one byte, read every in-stride bytes and written every
++ * out-stride bytes (both 1 for a plain copy); lines are `pitch` apart, and a
++ * pitch may be negative. Source and destination may overlap (the copy then
++ * reads everything first). */
++static void gcm_nv0039_copy(void)
++{
++    const u32 len = s_nv0039.line_len, lines = s_nv0039.lines;
++    const u32 sin = s_nv0039.fmt & 0xFFu, sout = (s_nv0039.fmt >> 8) & 0xFFu;
++    if (!len || !lines) return;
++    if (!sin || sin > 4 || !sout || sout > 4) {
++        static int n = 0; s_nv0039.refused++;
++        if (PS3_LOG_FIRST(n, 8))
++            fprintf(stderr, "[NV0039] copy refused: format 0x%04X (strides 1-4 only)\n", s_nv0039.fmt);
++        return;
++    }
++    const int lin = s_nv0039.dma_in != 0xFEED0001u, lout = s_nv0039.dma_out != 0xFEED0001u;
++    const s64 pin = s_nv0039.pitch_in, pout = s_nv0039.pitch_out;
++    const s64 rspan = (s64)(len - 1u) * sin + 1, wspan = (s64)(len - 1u) * sout + 1;
++    const u32 src0 = cellGcmResolveLocated(lin, s_nv0039.off_in);
++    const u32 dst0 = cellGcmResolveLocated(lout, s_nv0039.off_out);
++    const s64 slast = (s64)src0 + (s64)(lines - 1u) * pin, dlast = (s64)dst0 + (s64)(lines - 1u) * pout;
++    const s64 smin = slast < (s64)src0 ? slast : (s64)src0;
++    const s64 smax = (slast > (s64)src0 ? slast : (s64)src0) + rspan;
++    const s64 dmin = dlast < (s64)dst0 ? dlast : (s64)dst0;
++    const s64 dmax = (dlast > (s64)dst0 ? dlast : (s64)dst0) + wspan;
++    if (!src0 || !dst0 || smin <= 0 || dmin <= 0 ||
++        (ppu_vm_size && ((u64)smax > ppu_vm_size || (u64)dmax > ppu_vm_size))) {
++        static int n = 0; s_nv0039.refused++;
++        if (PS3_LOG_FIRST(n, 8))
++            fprintf(stderr, "[NV0039] copy refused: %s 0x%08X -> %s 0x%08X, %u x %u lines, pitch %d/%d"
++                            " (not guest memory)\n", lin ? "local" : "main", s_nv0039.off_in,
++                    lout ? "local" : "main", s_nv0039.off_out, len, lines, (int)pin, (int)pout);
++        return;
++    }
++    /* A source the draw engine rendered exists only on the GPU: write it back first. */
++    /* One line: its pitch is not used (GT6 sends 0), the line is the span. */
++    const s64 epin = lines == 1u ? (s64)len : pin, epout = lines == 1u ? (s64)len : pout;
++    if (rsx_draw_engine_enabled() && sin == 1u && epin > 0)
++        rsx_draw_engine_guest_read(lin ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN, s_nv0039.off_in,
++                                   (u32)epin, (len + 3u) / 4u, lines);
++    extern u8* vm_base;
++    const int plain = sin == 1u && sout == 1u;
++    const int overlap = smin < dmax && dmin < smax;
++    u8* tmp = NULL;
++    if (overlap) {
++        tmp = (u8*)malloc((size_t)len * lines);
++        if (!tmp) { s_nv0039.refused++; return; }
++        for (u32 l = 0; l < lines; l++) {
++            const u8* s = vm_base + (u32)((s64)src0 + (s64)l * pin);
++            for (u32 c = 0; c < len; c++) tmp[(size_t)l * len + c] = s[(size_t)c * sin];
++        }
++    }
++    for (u32 l = 0; l < lines; l++) {
++        const u32 d = (u32)((s64)dst0 + (s64)l * pout);
++        if (plain && !overlap) { gcm_row_copy(d, (u32)((s64)src0 + (s64)l * pin), len); continue; }
++        u8* dp = vm_base + d;
++        const u8* sp = overlap ? tmp + (size_t)l * len : vm_base + (u32)((s64)src0 + (s64)l * pin);
++        const u32 ss = overlap ? 1u : sin;
++        for (u32 c = 0; c < len; c++) dp[(size_t)c * sout] = sp[(size_t)c * ss];
++    }
++    free(tmp);
++    /* And a destination inside an engine surface takes the new bytes. */
++    if (rsx_draw_engine_enabled() && sout == 1u && epout > 0 && len >= 4u)
++        rsx_draw_engine_guest_wrote(lout ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN, s_nv0039.off_out,
++                                    (u32)epout, len / 4u, lines);
++    s_nv0039.copies++;
++    s_nv0039.bytes += (u64)len * lines;
++    { static int n = -1, cap = 8;
++      if (n < 0) { const char* e = getenv("GCM_NV0039_LOG"); cap = e ? atoi(e) : 8; n = 0; }
++      if (n < cap) { n++;
++          fprintf(stderr, "[NV0039] copy %s 0x%08X -> %s 0x%08X, %u bytes x %u lines, pitch %d/%d,"
++                          " strides %u/%u\n", lin ? "local" : "main", s_nv0039.off_in,
++                  lout ? "local" : "main", s_nv0039.off_out, len, lines, (int)pin, (int)pout, sin, sout); }
++      if ((s_nv0039.copies & 4095u) == 0)
++          fprintf(stderr, "[NV0039] %llu copies, %llu bytes, %llu refused\n",
++                  (unsigned long long)s_nv0039.copies, (unsigned long long)s_nv0039.bytes,
++                  (unsigned long long)s_nv0039.refused); }
++}
++
++static void gcm_nv0039_method(u32 method, u32 data)
++{
++    switch (method) {
++    case 0x0184: s_nv0039.dma_in    = data; return;
++    case 0x0188: s_nv0039.dma_out   = data; return;
++    case 0x030C: s_nv0039.off_in    = data; return;
++    case 0x0310: s_nv0039.off_out   = data; return;
++    case 0x0314: s_nv0039.pitch_in  = (s32)data; return;
++    case 0x0318: s_nv0039.pitch_out = (s32)data; return;
++    case 0x031C: s_nv0039.line_len  = data; return;
++    case 0x0320: s_nv0039.lines     = data; return;
++    case 0x0324: s_nv0039.fmt       = data; return;
++    case 0x0328: gcm_nv0039_copy(); return;
++    }
++}
++
+ static void gcm_2d_method(u32 subch, u32 method, u32 data)
+ {
+     /* GCM2D_TRACE=1: histogram of (subchannel, method) actually seen. The
+@@ -2662,15 +2835,19 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                 s_fifo_getoff += 4 + count * 4;
+                 continue;
+             }
+-            static int s1_2d = -1;
+-            if (s1_2d < 0) { const char* e = getenv("GCM_SUBCH1_2D"); s1_2d = e ? atoi(e) : 0; }
++            /* SET_OBJECT: the object this subchannel's methods go to from now on. */
++            if (method == 0 && count) {
++                const u32 oea = gcm_io2ea(s_fifo_getoff + 4);
++                if (oea) gcm_subch_bind(subch, vm_read32(oea));
++            }
++            const int subch_3d = gcm_subch_class(subch) == GCM_OBJ_3D;
+             /* A run of 3D methods inside one 1 MB IO page, with no per-word
+              * diagnostic on: its words are contiguous in guest memory, so the
+              * offset is translated once and the per-word checks below, none of
+              * which can match, are skipped. Most of a frame's words come this
+              * way (God of War HD: about five million vertex-program microcode and
+              * constant words a second). */
+-            if (!wdiag && count && (subch == 0 || (subch == 1 && !s1_2d)) &&
++            if (!wdiag && count && subch_3d &&
+                 ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
+                 const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
+                 if (dea) {
+@@ -2711,12 +2888,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                     if (s_user_handler_opd) cellGcmQueueUserCommand(vm_read32(dea));
+                     continue;
+                 }
+-                /* GCM_SUBCH1_3D=1: treat subchannel 1 as the 3D object too.
+-                 * The title issues NV4097 methods on it -- 0x1A80..0x1AC0 is
+-                 * SET_TEXTURE_OFFSET for units 4-6 -- and the 2D path silently
+-                 * discards whatever it does not recognise, so that state never
+-                 * reaches the renderer. SET_OBJECT binds are not tracked, which
+-                 * is what makes the subchannel-to-engine mapping a guess. */
++                /* GCM_SUBCH1_3D=1: treat an unbound subchannel 1 as the 3D
++                 * object (one title issues NV4097 methods on it -- 0x1A80..0x1AC0
++                 * is SET_TEXTURE_OFFSET for units 4-6). SET_OBJECT binds are
++                 * tracked now (gcm_subch_class); with none, subchannel 1 is
++                 * libgcm's NV0039. */
+                 /* GCM_OBJDBG=1: log every SET_OBJECT (method 0). The handle a
+                  * title binds to a subchannel is what says which engine that
+                  * subchannel drives; comparing subchannel 1 against subchannel 0
+@@ -2743,7 +2919,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                  * dropped on the floor -- for this title that included
+                  * SET_SHADER_PROGRAM, leaving one stale fragment program bound
+                  * for every draw in the game. Treat the subchannels the 2D path
+-                 * does not claim as 3D. GCM_SUBCH1_2D=1 restores the old split.
++                 * does not claim as 3D, except subchannel 1, which is NV0039
++                 * unless a SET_OBJECT says otherwise (gcm_subch_class).
+                  */
+                 /* GCM_SUBCH_GATE=<file>: while <file> exists, log every method on a
+                  * non-zero subchannel -- what each binding slot actually carries. */
+@@ -2805,7 +2982,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                  * same reason the live engine does, and masks them itself. */
+                 if (wdiag) { static int eng = -1;
+                   if (eng < 0) eng = rsx_draw_engine_enabled();
+-                  if (eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
++                  if (eng && gcm_engine_takes(subch, (subch << 13) | m))
++                      rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
+ 
+                 /* RSX_LIVE_FEED_DBG=1: what the FIFO actually carries. Counted
+                  * for any run, live engine or not, so the method stream and the
+@@ -2832,8 +3010,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                     cellGcmQueueUserCommand(vm_read32(dea));
+                 } else if (mfull == 0xE920u || mfull == 0xE924u) {
+                     cellGcmSetFlipCommand(vm_read32(dea) & 7u);
+-                } else if (subch == 0 || (subch == 1 && !s1_2d)) {
++                } else if (subch_3d) {
+                     gcm_3d_method(&s_state, m, vm_read32(dea), legacy_state_live);
++                } else if (gcm_subch_class(subch) == GCM_OBJ_M2MF) {
++                    gcm_nv0039_method(m, vm_read32(dea));
+                 } else
+                     gcm_2d_method(subch, m, vm_read32(dea));
+                 }
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 512be88..86f7e13 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -222,6 +222,7 @@ static struct {
+     u64 reads_s, reads_i, reads_i_stale, reads_i_in_step, reads_i_failed;
+     u64 reads_cube;         /* cube maps made of six colour surfaces (C)  */
+     u64 surfaces_shared;    /* surfaces made beside another format's (D94) */
++    u64 siblings_stale;     /* reads that passed over an older same-format sibling (D95) */
+     u64 write_serial;       /* orders colour and depth writes to one address */
+ 
+     /* staging: decoded texture levels, the constant blocks, the index list */
+@@ -390,7 +391,12 @@ void rsx_draw_engine_decode_render_state(const rsx_dispatch* rsx,
+      * so with bit 0 clear is not verified; PS3RECOMP_ENG_ALPHA_TO_ONE=0 turns
+      * it off for an A/B (batch 6 review I-1). */
+     static int a2one = -1;
+-    if (a2one < 0) { const char* e = getenv("PS3RECOMP_ENG_ALPHA_TO_ONE"); a2one = !(e && *e && atoi(e) == 0); }
++    if (a2one < 0) {
++        const char* e = getenv("PS3RECOMP_ENG_ALPHA_TO_ONE");
++        a2one = !(e && *e && atoi(e) == 0);
++        /* The run's log says when the A/B is in force (batch 7 review M-1). */
++        if (!a2one) fprintf(stderr, "[rsx engine] alpha to one off (PS3RECOMP_ENG_ALPHA_TO_ONE=0)\n");
++    }
+     rs->alpha_to_one      = a2one ? (rsx_dsp_reg(rsx, M_AA_CONTROL) >> 8) & 1 : 0;
+ }
+ 
+@@ -691,8 +697,8 @@ static u32 eng_oldest_slot(const char* what, const u32* last_use, size_t stride,
+  * one pass, and reads each format's tiles back in that format; replacing the
+  * surface at each switch lost the other format's tiles, and with the new
+  * surface's write serial at 0 a read went to the shadow copy's depth at that
+- * address instead (pass-dump source g), so the picture under the HUD was
+- * black. A read takes the surface of its own format, else the one written
++ * address instead (pass-dump source g): white-outs and torn tiles in the
++ * driven frames. A read takes the surface of its own format, else the one written
+  * last (eng_surface_for_texture); a transfer or a flip takes the one written
+  * last. What one format's draws overwrite in another's memory is not seen by
+  * a read in the other format (BACKLOG). */
+@@ -701,11 +707,41 @@ static u32 eng_oldest_slot(const char* what, const u32* last_use, size_t stride,
+  * transfer, flip or guest-memory store ever matches one. */
+ #define ENG_LOCATION_NO_COLOUR 0x4E4Fu
+ 
++/* PS3RECOMP_ENG_WATCH=<lo>-<hi> (RSX offsets, hex; diagnosis, D95): log the
++ * colour and depth targets bound over that range and the textures read from
++ * it, each with what the engine holds there, up to 64 distinct lines. The
++ * question it answers: is memory no host code writes a render target's? */
++static int eng_watch_hit(u32 offset, u64 bytes)
++{
++    static int on = -1; static u32 lo, hi;
++    if (on < 0) {
++        const char* e = getenv("PS3RECOMP_ENG_WATCH");
++        char* end = NULL;
++        on = 0;
++        if (e) { lo = (u32)strtoul(e, &end, 16);
++                 if (end && *end == '-') { hi = (u32)strtoul(end + 1, NULL, 16); on = hi > lo; } }
++    }
++    return on && (u64)offset < hi && (u64)offset + bytes > lo;
++}
++static int eng_watch_new(u32 a, u32 b, u32 c, u32 d)
++{
++    static u32 seen[64][4]; static u32 n;
++    for (u32 i = 0; i < n; i++)
++        if (seen[i][0] == a && seen[i][1] == b && seen[i][2] == c && seen[i][3] == d) return 0;
++    if (n >= 64) return 0;
++    seen[n][0] = a; seen[n][1] = b; seen[n][2] = c; seen[n][3] = d; n++;
++    return 1;
++}
++
+ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
+                           rsx_be_format want_fmt, u32 pitch, u32 aa_grid)
+ {
+     if (!want_w) want_w = g.width;
+     if (!want_h) want_h = g.height;
++    if (eng_watch_hit(offset, (u64)(pitch ? pitch : want_w * 4u) * want_h) &&
++        eng_watch_new(1u, offset, (u32)want_fmt, (want_w << 16) | want_h))
++        fprintf(stderr, "[rsx engine] watch: colour target %u:0x%08X %ux%u fmt %d pitch %u aa 0x%X at frame %u\n",
++                location, offset, want_w, want_h, (int)want_fmt, pitch, aa_grid, g.frames);
+ 
+     u32 slot = ENG_MAX_SURFACES;
+     int other_format = 0;
+@@ -884,6 +920,7 @@ static u32 eng_transfer_bpp(rsx_be_format fmt)
+  * written last. *newest gets the latest colour write at the address over all
+  * of them, which a depth target there must be newer than to be read instead.
+  * ENG_INVALID when no colour surface is there. */
++#define ENG_SIBLING_RECENT_FRAMES 1u
+ static u32 eng_surface_for_texture(u32 location, u32 offset, u32 tex_format, u64* newest)
+ {
+     rsx_be_format want = RSX_BE_FMT_NONE;
+@@ -904,6 +941,22 @@ static u32 eng_surface_for_texture(u32 location, u32 offset, u32 tex_format, u64
+         if (s->fmt == want &&
+             (same == ENG_INVALID || s->color_serial > g.surfaces[same].color_serial)) same = i;
+     }
++    /* A sibling of the texture's own format wins only while it is about as
++     * recent as the newest write at the address: written in the same frame
++     * as it or the one before (ENG_SIBLING_RECENT_FRAMES). An older one holds
++     * a picture the address has since been drawn over in the other format,
++     * and the RSX would read those newer bytes; the newest surface is the
++     * nearer reading of them (the exact one, a typeless copy, is BACKLOG). */
++    if (same != ENG_INVALID && any != same &&
++        g.surfaces[any].write_frame - g.surfaces[same].write_frame > ENG_SIBLING_RECENT_FRAMES) {
++        g.siblings_stale++;
++        static int n = 0;
++        if (n < 8) { n++;
++            fprintf(stderr, "[rsx engine] texture %u:0x%08X fmt 0x%02X: same-format surface last written"
++                            " at frame %u, newer one at %u; taking the newer\n", location, offset,
++                    tex_format, g.surfaces[same].write_frame, g.surfaces[any].write_frame); }
++        return any;
++    }
+     return same != ENG_INVALID ? same : any;
+ }
+ 
+@@ -915,7 +968,8 @@ static u32 eng_surface_for_texture(u32 location, u32 offset, u32 tex_format, u64
+  * resolve into the RGBA8 one's rows (rsx_live_draw.c's resolve takes the same
+  * rule, and its comment records copying out of a stale surface at 0x0 before
+  * it did). */
+-static u32 eng_surface_at(u32 location, u32 offset, u32 pitch, u32* xb, u32* y)
++static u32 eng_surface_at(u32 location, u32 offset, u32 pitch, u32* xb, u32* y,
++                          rsx_be_format prefer)
+ {
+     u32 best = ENG_INVALID;
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+@@ -925,11 +979,19 @@ static u32 eng_surface_at(u32 location, u32 offset, u32 pitch, u32* xb, u32* y)
+         if (!bpp || s->pitch != pitch) continue;
+         const u32 d = offset - s->offset;
+         if (d / pitch >= s->h || d % pitch >= s->w * bpp) continue;
+-        /* Of two at one base (one per format, D94), the one written last. */
+-        if (best != ENG_INVALID && (g.surfaces[best].offset > s->offset ||
+-                                    (g.surfaces[best].offset == s->offset &&
+-                                     g.surfaces[best].color_serial > s->color_serial)))
+-            continue;
++        /* Of two at one base (one per format, D94), the one of the format
++         * the caller can use (`prefer`: a guest write is pushed into an RGBA8
++         * surface only, D95), else the one written last. */
++        if (best != ENG_INVALID) {
++            const eng_surface* b = &g.surfaces[best];
++            if (b->offset > s->offset) continue;
++            if (b->offset == s->offset) {
++                const int bp = prefer != RSX_BE_FMT_NONE && b->fmt == prefer;
++                const int sp = prefer != RSX_BE_FMT_NONE && s->fmt == prefer;
++                if (bp && !sp) continue;
++                if (bp == sp && b->color_serial > s->color_serial) continue;
++            }
++        }
+         best = i;
+         *xb = d % pitch;
+         *y = d / pitch;
+@@ -997,7 +1059,7 @@ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32
+ {
+     if (!g.ready || !g.be->readback || !pitch || !w || !h) return;
+     u32 xb = 0, y = 0;
+-    const u32 slot = eng_surface_at(location, offset, pitch, &xb, &y);
++    const u32 slot = eng_surface_at(location, offset, pitch, &xb, &y, RSX_BE_FMT_NONE);
+     if (slot == ENG_INVALID) {
+         if (eng_coherence_log())
+             fprintf(stderr, "[rsx engine] guest_read %u:0x%08X %ux%u: no surface\n",
+@@ -1050,7 +1112,7 @@ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32
+ {
+     if (!g.ready || !g.be->color_target_write || !pitch || !w || !h) return;
+     u32 x = 0, y = 0;
+-    const u32 slot = eng_surface_at(location, offset, pitch, &x, &y);
++    const u32 slot = eng_surface_at(location, offset, pitch, &x, &y, RSX_BE_FMT_R8G8B8A8);
+     /* color_target_write takes R,G,B,A bytes: an A8R8G8B8 surface only. */
+     if (slot == ENG_INVALID || g.surfaces[slot].fmt != RSX_BE_FMT_R8G8B8A8) {
+         if (eng_coherence_log())
+@@ -1182,6 +1244,9 @@ static void eng_zdepth_extend(eng_zdepth* z, u32 rt_w, u32 rt_h)
+ 
+ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
+ {
++    if (eng_watch_hit(offset, (u64)rt_w * rt_h * 4u) && eng_watch_new(2u, offset, rt_w, rt_h))
++        fprintf(stderr, "[rsx engine] watch: depth target %u:0x%08X %ux%u at frame %u\n",
++                location, offset, rt_w, rt_h, g.frames);
+     /* The attachment must cover the whole canvas: an early pass declaring a
+      * smaller clip than the live viewport otherwise gets a target the host
+      * API rejects when a later, larger pass binds it. */
+@@ -2944,6 +3009,24 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+         const int compressed = base_fmt == RSX_TEX_FMT_DXT1 ||
+                                base_fmt == RSX_TEX_FMT_DXT23 ||
+                                base_fmt == RSX_TEX_FMT_DXT45;
++        if (eng_watch_hit(t.offset, (u64)(t.pitch ? t.pitch : t.width * 4u) * t.height) &&
++            eng_watch_new(3u, t.offset, t.format, (t.width << 16) | t.height)) {
++            u32 cover = 0, zcover = 0;
++            for (u32 i = 0; i < g.n_surfaces; i++)
++                if (g.surfaces[i].handle && g.surfaces[i].location == t.location &&
++                    t.offset >= g.surfaces[i].offset &&
++                    t.offset < g.surfaces[i].offset + (g.surfaces[i].pitch ? g.surfaces[i].pitch : g.surfaces[i].w * 4u) * g.surfaces[i].h)
++                    cover++;
++            for (u32 i = 0; i < g.n_zdepths; i++)
++                if (g.zdepths[i].location == t.location && t.offset >= g.zdepths[i].offset &&
++                    t.offset < g.zdepths[i].offset + g.zdepths[i].w * 4u * g.zdepths[i].h) zcover++;
++            const u8* gp = eng_guest_ptr(NULL, t.location, t.offset, 64u);
++            u32 nz = 0; for (u32 k = 0; gp && k < 64u; k++) nz += gp[k] != 0;
++            fprintf(stderr, "[rsx engine] watch: texture %u:0x%08X fmt 0x%02X %ux%u pitch %u mips %u at frame %u:"
++                            " %u colour surface(s), %u depth target(s) cover it; first 64 guest bytes %u non-zero\n",
++                    t.location, t.offset, t.format, t.width, t.height, t.pitch, t.mipmaps, g.frames,
++                    cover, zcover, nz);
++        }
+         /* Of the colour surfaces at the address (one per format, D94), the
+          * one this texture's format reads. */
+         u64 colour_serial = 0;
+@@ -4050,11 +4133,12 @@ static void eng_surface_reads_log(void)
+             (unsigned long long)g.reads_i_failed, (unsigned long long)g.reads_cube);
+     fprintf(stderr, "[rsx engine] draws dropped after %u frames: fetch %llu mixed %llu"
+                     " topology %llu empty %llu target %llu pipeline %llu texture %llu,"
+-                    " pipelines %u, memory %llu, shared surfaces %llu\n",
++                    " pipelines %u, memory %llu, shared surfaces %llu, stale siblings %llu\n",
+             g.frames, s_drops[ENG_DROP_FETCH], s_drops[ENG_DROP_MIXED],
+             s_drops[ENG_DROP_TOPOLOGY], s_drops[ENG_DROP_EMPTY], s_drops[ENG_DROP_TARGET],
+             s_drops[ENG_DROP_PIPELINE], s_drops[ENG_DROP_TEXTURE], g.n_pipelines,
+-            s_drops[ENG_DROP_MEMORY], (unsigned long long)g.surfaces_shared);
++            s_drops[ENG_DROP_MEMORY], (unsigned long long)g.surfaces_shared,
++            (unsigned long long)g.siblings_stale);
+ }
+ 
+ static void eng_present(u32 buffer_id)
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index bde8311..ae64a5e 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -15,6 +15,13 @@
+ #include <string.h>
+ #include "ps3emu/log_first.h"
+ 
++/* The member of the multiple-target output struct the generator writes for
++ * colour target t (the PSOutput struct below). The alpha-to-one and sRGB
++ * rewrites look the members up by this text, so a change here changes all
++ * three; a program whose struct is missing them is dropped with a log line
++ * (fp_returns_struct callers return -1). */
++#define FP_MRT_MEMBER "float4 t%u : SV_TARGET%u;"
++
+ /* ---- DWORD 0 (OPDEST) --------------------------------------------------- */
+ #define FP_END              (1u << 0)
+ #define FP_OUT_REG_SHIFT    1
+@@ -1380,8 +1387,9 @@ static int rsx_fp_decompile_internal(
+         out_puts(&p, "struct PSOutput {\n");
+         for (u32 t = 0; t < targets; t++) {
+             char member[64];
+-            snprintf(member, sizeof(member),
+-                     "    float4 t%u : SV_TARGET%u;\n", t, t);
++            /* FP_MRT_MEMBER: the alpha-to-one and sRGB rewrites find the
++             * targets by this exact text, so both use the same macro. */
++            snprintf(member, sizeof(member), "    " FP_MRT_MEMBER "\n", t, t);
+             out_puts(&p, member);
+         }
+         if (depth_export)
+@@ -1670,7 +1678,7 @@ int rsx_fp_apply_alpha_to_one(char* hlsl, u32 out_size)
+         size_t at = 0;
+         for (u32 t = 0; t < 4; t++) {
+             char member[32];
+-            snprintf(member, sizeof member, " t%u : SV_TARGET%u;", t, t);
++            snprintf(member, sizeof member, " " FP_MRT_MEMBER, t, t);   /* as emitted (batch 7 review M-6) */
+             if (!strstr(hlsl, member)) continue;
+             at += (size_t)snprintf(sets + at, sizeof sets - at,
+                                    "    _rsx_a2one_out.t%u.a = 1.0;\n", t);
+@@ -1950,7 +1958,7 @@ int rsx_fp_apply_srgb_output(char* hlsl, u32 capacity)
+         unsigned targets = 0;
+         for (unsigned t = 0; t < 4; ++t) {
+             char field[64];
+-            snprintf(field, sizeof field, "    float4 t%u : SV_TARGET%u;", t, t);
++            snprintf(field, sizeof field, "    " FP_MRT_MEMBER, t, t);
+             if (!strstr(hlsl, field)) continue;
+             const int added = snprintf(suffix + n, sizeof suffix - (size_t)n,
+                 "    _rsx_color_out.t%u = _rsx_srgb_output(_rsx_color_out.t%u);\n", t, t);
+diff --git a/libs/video/rsx_metal_backend.m b/libs/video/rsx_metal_backend.m
+index a01b13c..5858df6 100644
+--- a/libs/video/rsx_metal_backend.m
++++ b/libs/video/rsx_metal_backend.m
+@@ -4519,7 +4519,8 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
+         }
+ 
+         if (s_eng_dropped) {
+-            fprintf(stderr, "[rsx engine/metal] dropped %u record(s) (cap %d)\n",
++            fprintf(stderr, "[rsx engine/metal] dropped %u record(s) (record cap %d, or a staging"
++                            " arena not allocated: see the staging line)\n",
+                     s_eng_dropped, ENG_MAX_RECORDS);
+             s_eng_dropped = 0;
+         }
+diff --git a/libs/video/tests/test_color_feedback_engine.c b/libs/video/tests/test_color_feedback_engine.c
+index 2e6932c..b45c637 100644
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -104,11 +104,21 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+   T(fp16!=rgba&&hf!=hr&&stub.alive[hr]&&g.surfaces[rgba].fmt==RSX_BE_FMT_R8G8B8A8,"a target bound in another format at an address gets a surface beside the first, which stays");
+   m(M_TEX_UNIT+0x00,0x40000);draw_triangle();
+   T(stub.n_draw==2&&s_bind_src[0]=='S'&&stub.bound_tex[0]==hr,"an RGBA8 read there takes the RGBA8 surface, not the FP16 target nor the older depth");
+-  u32 xb=0,yy=0;T(eng_surface_at(RSX_LOCATION_LOCAL,0x40000,1024,&xb,&yy)==fp16,"a transfer takes the surface written last (FP16)");
++  u32 xb=0,yy=0;T(eng_surface_at(RSX_LOCATION_LOCAL,0x40000,1024,&xb,&yy,RSX_BE_FMT_NONE)==fp16,"a transfer takes the surface written last (FP16)");
+   m(M_TEX_UNIT+4,1|(2<<4)|(0xBA<<8)|(1<<16));m(M_SURFACE_FORMAT,0x148);eng_current_target_set(tr);
+   T(tr[0]==rgba&&g.surfaces[rgba].handle==hr&&stub.alive[hf],"switching back finds the first surface again, and the FP16 one stays");
+   draw_triangle();T(stub.n_draw==3&&s_bind_src[0]=='S'&&stub.bound_tex[0]==hf,"an FP16 read takes the FP16 surface while the RGBA8 one is the target");
+-  T(eng_surface_at(RSX_LOCATION_LOCAL,0x40000,1024,&xb,&yy)==rgba,"a transfer takes the surface written last (RGBA8)");
++  T(eng_surface_at(RSX_LOCATION_LOCAL,0x40000,1024,&xb,&yy,RSX_BE_FMT_NONE)==rgba,"a transfer takes the surface written last (RGBA8)");
++  /* D95 (batch 7 review I-3, M-2): a caller's format wins at a base (a guest write is pushed
++   * into an RGBA8 surface only); a same-format sibling much older than the newest write at the
++   * address is passed over; a format that matches no sibling takes the newest. */
++  T(eng_surface_at(RSX_LOCATION_LOCAL,0x40000,1024,&xb,&yy,RSX_BE_FMT_R16G16B16A16F)==fp16,"a transfer that wants FP16 takes the FP16 surface though the RGBA8 one is newer");
++  {u64 nw=0;g.surfaces[rgba].write_frame=10;g.surfaces[fp16].write_frame=9;
++   T(eng_surface_for_texture(RSX_LOCATION_LOCAL,0x40000,0xBA,&nw)==fp16&&nw==g.surfaces[rgba].color_serial,"an FP16 read takes the FP16 sibling written the frame before the newest, and reports the newest serial");
++   g.surfaces[fp16].write_frame=2;const u64 st=g.siblings_stale;
++   T(eng_surface_for_texture(RSX_LOCATION_LOCAL,0x40000,0xBA,&nw)==rgba&&g.siblings_stale==st+1,"an FP16 sibling 8 frames older than the newest write is passed over, and counted");
++   T(eng_surface_for_texture(RSX_LOCATION_LOCAL,0x40000,0x81,&nw)==rgba,"a format no sibling has (B8) takes the newest");
++   g.surfaces[fp16].write_frame=9;}
+   T(g.surfaces_shared==1,"the surface made beside another is counted once");down();}
+  /* SET_SURFACE_COLOR_TARGET NONE (a depth-only pass) writes no colour: its colour
+   * registers must not replace the target at that address. GT6's shadow pass leaves colour
+diff --git a/libs/video/tests/test_gcm_legacy_state_filter.c b/libs/video/tests/test_gcm_legacy_state_filter.c
+index e16e7cb..7b0a503 100644
+--- a/libs/video/tests/test_gcm_legacy_state_filter.c
++++ b/libs/video/tests/test_gcm_legacy_state_filter.c
+@@ -2,8 +2,8 @@
+  * something reads that state: the vtable backend, or the walker without the
+  * draw engine. With the draw engine up and no vtable, only the methods
+  * rsx_process_method acts on beyond its state reach it (cellGcmSys.c,
+- * gcm_legacy_method_has_effect). Subchannel 1 (not 2D by default) reaches
+- * rsx_state the same way and is filtered the same way.
++ * gcm_legacy_method_has_effect). Subchannel 1 read as 3D (GCM_SUBCH1_3D=1; unbound it is
++ * NV0039, test_gcm_nv0039.c) reaches rsx_state the same way and is filtered the same way.
+  *
+  * cc -std=gnu17 -I include -I libs/video
+  *   libs/video/tests/test_gcm_legacy_state_filter.c
+@@ -123,6 +123,7 @@ int main(int argc, char** argv)
+     const int trace = argc > 1 && strcmp(argv[1], "trace") == 0;
+     if (trace) setenv("RSX_TRACE", "1", 1); else unsetenv("RSX_TRACE");
+     setvbuf(stdout, NULL, _IONBF, 0);
++    setenv("GCM_SUBCH1_3D", "1", 1);
+     const uint32_t vm_size = ppu_hle_inject_base + 0x10000u;
+     vm_base = (uint8_t*)calloc(1, vm_size);
+     if (!vm_base) { puts("FAIL: guest VM alloc"); return 1; }
+diff --git a/libs/video/tests/test_gcm_nv0039.c b/libs/video/tests/test_gcm_nv0039.c
+new file mode 100644
+index 0000000..068aca6
+--- /dev/null
++++ b/libs/video/tests/test_gcm_nv0039.c
+@@ -0,0 +1,201 @@
++/* NV0039 (memory to memory) on subchannel 1, and which subchannels reach the 3D engine.
++ *
++ * libgcm binds NV0039 to subchannel 1 in its start-up command buffer, which the HLE init
++ * does not write, so a title that keeps the default bindings sends its
++ * cellGcmSetTransferData copies on subchannel 1 with no SET_OBJECT (Gran Turismo 6 loads its
++ * car textures into RSX local memory that way). The walker handed subchannel 1 to the 3D
++ * engine: the copies never ran, and their parameters landed in NV4097's alpha and blend
++ * registers. It also fed every 2D subchannel's methods to the engine's register file.
++ *
++ * Checks: an unbound subchannel 1 copy moves the bytes (main to local, pitches, gaps kept);
++ * an overlapping copy reads before it writes; strides other than 1 gather and scatter;
++ * subchannel 1 and 6 methods do not reach the 3D engine while subchannel 0's do; a
++ * SET_OBJECT of NV4097 on subchannel 1 makes it 3D (no copy, its methods reach the engine).
++ *
++ * cc -std=gnu17 -I include -I libs/video libs/video/tests/test_gcm_nv0039.c
++ *   -ffunction-sections -fdata-sections -Wl,-dead_strip -o /tmp/test_gcm_nv0039
++ *   (gcc: -Wl,--gc-sections -pthread -lm)
++ */
++#include "../cellGcmSys.c"
++void ps3_ms(const char* key) { (void)key; }   /* the milestone log is not under test */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++ps3_guest_caller_fn g_ps3_guest_caller;
++PPU_THREAD_LOCAL ppu_context* g_active_ctx;
++u32 g_rsx_last_reference;
++void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
++void ppu_dump_bctrl_ring(uint32_t n, const char* why) { (void)n; (void)why; }
++void ppu_dump_guest_stack(ppu_context* c, const char* why) { (void)c; (void)why; }
++void rsx_state_init(rsx_state* state) { (void)state; }
++int  rsx_process_method(rsx_state* state, u32 method, u32 data) { (void)state; (void)method; (void)data; return 0; }
++int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
++{ (void)state; (void)method; (void)src; (void)count; return 0; }
++int  rsx_draw_engine_enabled(void) { return 1; }
++rsx_backend* rsx_get_backend(void) { return NULL; }
++/* What the 3D engine's register file is handed, with the subchannel bits. */
++static u32 eng_seen[256], eng_n;
++void rsx_draw_engine_method(u32 method, u32 arg) { (void)arg; if (eng_n < 256) eng_seen[eng_n++] = method; }
++void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
++static int s_reads, s_wrotes;
++void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; s_reads++; }
++void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; s_wrotes++; }
++int  rsx_live_draw_enabled(void) { return 0; }
++void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
++int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
++{ (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
++void rsx_live_draw_note_resolve(u32 a, u32 b, u32 c, u32 d) { (void)a; (void)b; (void)c; (void)d; }
++int  rsx_live_draw_resolve_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g, u32 h,
++                                u32 i, u32 j, u32 k, u32 l)
++{ (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; (void)j; (void)k; (void)l; return 0; }
++void rsx_raise_user_cmd(uint32_t arg) { (void)arg; }
++
++#define IO_ADDR    0x00100000u      /* IO offset 0 is here: the command buffer, then main-memory data */
++#define IO_SIZE    0x00100000u
++#define CMD_SIZE   0x00010000u
++#define MAIN_SRC   0x00020000u      /* IO offset of the main-memory source */
++#define LOCAL_BASE 0x00300000u      /* "RSX local memory" in the test's guest VM */
++
++static uint32_t g_heap = 0x00600000u;
++static u32 host_alloc(u32 size, u32 align)
++{
++    if (!align) align = 4;
++    g_heap = (g_heap + align - 1u) & ~(align - 1u);
++    u32 r = g_heap;
++    g_heap += size;
++    return r;
++}
++static void gw32(uint32_t ea, uint32_t v)
++{
++    uint8_t* p = vm_base + ea;
++    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
++}
++static void host_w32(u32 ea, u32 v) { gw32(ea, v); }
++
++static int fails;
++static void check(int ok, const char* what)
++{
++    printf("[%s] %s\n", ok ? "PASS" : "FAIL", what);
++    fails += !ok;
++}
++
++/* The command stream under construction: single-word methods, (subchannel << 13) | method. */
++static u32 s_io, s_ctrl;
++static void emit(u32 sm, u32 v)
++{
++    gw32(IO_ADDR + s_io, (1u << 18) | sm);
++    gw32(IO_ADDR + s_io + 4, v);
++    s_io += 8;
++}
++static void run(void)
++{
++    eng_n = 0;
++    s_fifo_getoff = 0;
++    vm_write32(s_ctrl + 4, 0);
++    vm_write32(s_ctrl + 0, s_io);
++    cellGcm_rsx_process_fifo();
++    s_io = 0;
++}
++/* One cellGcmSetTransferData-style copy on subchannel 1. */
++static void copy(u32 dma_in, u32 off_in, s32 pitch_in, u32 dma_out, u32 off_out, s32 pitch_out,
++                 u32 len, u32 lines, u32 fmt)
++{
++    emit(0x2184, dma_in);
++    emit(0x2188, dma_out);
++    emit(0x230C, off_in);
++    emit(0x2310, off_out);
++    emit(0x2314, (u32)pitch_in);
++    emit(0x2318, (u32)pitch_out);
++    emit(0x231C, len);
++    emit(0x2320, lines);
++    emit(0x2324, fmt);
++    emit(0x2328, 0);
++}
++static int engine_saw(u32 sm)
++{
++    for (u32 i = 0; i < eng_n; i++) if (eng_seen[i] == sm) return 1;
++    return 0;
++}
++
++int main(void)
++{
++    setvbuf(stdout, NULL, _IONBF, 0);
++    unsetenv("GCM_SUBCH1_3D"); unsetenv("GCM_SUBCH1_2D"); unsetenv("PS3RECOMP_ENG_2D_FEED");
++    const uint32_t vm_size = ppu_hle_inject_base + 0x10000u;
++    vm_base = (uint8_t*)calloc(1, vm_size);
++    if (!vm_base) { puts("FAIL: guest VM alloc"); return 1; }
++    ppu_vm_size = vm_size;
++    u32 ctx_out = host_alloc(4, 4);
++    (void)cellGcmSetupContext(ctx_out, CMD_SIZE, IO_SIZE, IO_ADDR, host_alloc, host_w32);
++    s_ctrl = (uint32_t)(uintptr_t)cellGcmGetControlRegister();
++    s_config.localAddress = LOCAL_BASE;
++
++    /* 1. Main to local: 3 lines of 10 bytes, source pitch 16, destination pitch 32. */
++    for (u32 i = 0; i < 64; i++) vm_base[IO_ADDR + MAIN_SRC + i] = (u8)(0x40 + i);
++    memset(vm_base + LOCAL_BASE + 0x1000, 0xEE, 128);
++    s_reads = s_wrotes = 0;
++    copy(0xFEED0001u, MAIN_SRC, 16, 0xFEED0000u, 0x1000, 32, 10, 3, 0x0101);
++    run();
++    int ok = 1;
++    for (u32 l = 0; l < 3; l++)
++        for (u32 c = 0; c < 32; c++) {
++            const u8 got = vm_base[LOCAL_BASE + 0x1000 + l * 32 + c];
++            const u8 want = c < 10 ? (u8)(0x40 + l * 16 + c) : 0xEE;
++            if (got != want) ok = 0;
++        }
++    check(ok, "an unbound subchannel 1 copy (NV0039) moves 3 lines of 10 bytes, main to local, and keeps the gaps");
++    check(gcm_nv0039_copies() == 1, "one copy counted");
++    check(s_wrotes == 1, "the destination is offered to the engine's surfaces");
++    check(!engine_saw(0x2310) && !engine_saw(0x0310), "NV0039's OFFSET_OUT does not reach the 3D engine (its BLEND_ENABLE)");
++
++    /* 2. Overlap: one line of 16 bytes moved 4 bytes up inside local memory. */
++    for (u32 i = 0; i < 32; i++) vm_base[LOCAL_BASE + 0x2000 + i] = (u8)i;
++    copy(0xFEED0000u, 0x2000, 16, 0xFEED0000u, 0x2004, 16, 16, 1, 0x0101);
++    run();
++    ok = 1;
++    for (u32 i = 0; i < 16; i++) if (vm_base[LOCAL_BASE + 0x2004 + i] != (u8)i) ok = 0;
++    check(ok, "an overlapping copy reads before it writes");
++
++    /* 3. Strides: every second byte in, every fourth out. */
++    for (u32 i = 0; i < 16; i++) vm_base[LOCAL_BASE + 0x3000 + i] = (u8)(0x80 + i);
++    memset(vm_base + LOCAL_BASE + 0x3100, 0, 32);
++    copy(0xFEED0000u, 0x3000, 16, 0xFEED0000u, 0x3100, 32, 4, 1, 0x0402);
++    run();
++    ok = vm_base[LOCAL_BASE + 0x3100] == 0x80 && vm_base[LOCAL_BASE + 0x3104] == 0x82 &&
++         vm_base[LOCAL_BASE + 0x3108] == 0x84 && vm_base[LOCAL_BASE + 0x310C] == 0x86 &&
++         vm_base[LOCAL_BASE + 0x3101] == 0;
++    check(ok, "in stride 2, out stride 4: the columns are gathered and scattered");
++
++    /* 4. Only subchannel 0 feeds the engine: an NV3089 parameter on 6 does not. */
++    emit(0x0310, 0);            /* NV4097 BLEND_ENABLE on subchannel 0 */
++    emit(0xC304, 3);            /* NV3089 SET_OPERATION on subchannel 6 */
++    run();
++    check(engine_saw(0x0310), "subchannel 0's methods reach the 3D engine");
++    check(!engine_saw(0xC304), "subchannel 6's NV3089 methods do not reach the 3D engine (its ALPHA_TEST_ENABLE)");
++
++    /* 5. SET_OBJECT NV4097 on subchannel 1: it is a 3D subchannel from then on. */
++    const u64 before = gcm_nv0039_copies();
++    emit(0x2000, GCM_HANDLE_NV4097);
++    copy(0xFEED0001u, MAIN_SRC, 16, 0xFEED0000u, 0x1000, 32, 10, 3, 0x0101);
++    run();
++    check(gcm_nv0039_copies() == before, "after SET_OBJECT NV4097 on subchannel 1 no copy runs there");
++    check(engine_saw(0x2310), "and its methods reach the 3D engine");
++    emit(0x2000, GCM_HANDLE_NV0039);
++    copy(0xFEED0001u, MAIN_SRC, 16, 0xFEED0000u, 0x1000, 32, 10, 3, 0x0101);
++    run();
++    check(gcm_nv0039_copies() == before + 1, "SET_OBJECT NV0039 on subchannel 1 makes it a copy engine again");
++
++    printf("[gcm_nv0039] %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
++    free(vm_base);
++    return fails ? 1 : 0;
++}
+diff --git a/tools/test_gcm_nv0039.py b/tools/test_gcm_nv0039.py
+new file mode 100644
+index 0000000..41e26b8
+--- /dev/null
++++ b/tools/test_gcm_nv0039.py
+@@ -0,0 +1,27 @@
++#!/usr/bin/env python3
++"""NV0039 copies on an unbound subchannel 1, and only 3D subchannels feeding the draw
++engine (libs/video/tests/test_gcm_nv0039.c, which compiles cellGcmSys.c in)."""
++import os
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++
++root = Path(__file__).resolve().parents[1]
++if os.name == 'nt':
++    print('SKIP: the GCM get fixture uses POSIX linking')
++    raise SystemExit(0)
++with tempfile.TemporaryDirectory(prefix='gcm-nv0039-') as tmp:
++    binary = Path(tmp) / 'test'
++    linker = ['-Wl,-dead_strip'] if sys.platform == 'darwin' else ['-Wl,--gc-sections', '-pthread', '-lm']
++    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-UNDEBUG',
++                    '-ffunction-sections', '-fdata-sections',
++                    '-I' + str(root / 'include'), '-I' + str(root / 'libs/video'),
++                    str(root / 'libs/video/tests/test_gcm_nv0039.c'), *linker,
++                    '-o', str(binary)], check=True)
++    for args in ([],):
++        result = subprocess.run([str(binary), *args], timeout=30, capture_output=True, text=True)
++        print(result.stdout.strip())
++        if result.returncode:
++            print(result.stderr[-2000:])
++            raise SystemExit('test_gcm_nv0039 failed')

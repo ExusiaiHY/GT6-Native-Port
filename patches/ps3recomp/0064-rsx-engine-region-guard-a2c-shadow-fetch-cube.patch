@@ -1,0 +1,816 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] RSX engine: reads inside a surface guarded and counted;
+ alpha to coverage; depth-comparison fetches; cube maps of six surfaces
+
+Upstream: not yet submitted; written to be upstreamed (generic)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0063)
+
+What: (1) the read of a rectangle inside a colour surface (0063, pass-dump
+source 'i') is taken only while the surface is what that memory holds:
+drawn in this frame or the last, and not yet stored to guest memory;
+otherwise guest memory is the source, as before 0063. A read no longer
+refreshes the surface's age. The engine counts its reads of part of
+another surface (s, i, and i reads left to guest memory as stale, in step
+or failed) and logs the running totals every 600 presents.
+(2) Metal's color_snapshot_region checks the scaled origin and size when
+it records, so a refusal leaves the engine its guest upload; a colour
+snapshot dropped at encode (its copy already bound, so sampled blank) is
+logged, not silent.
+(3) SET_ANTI_ALIASING_CONTROL bit 4, alpha to coverage, was ignored. Each
+engine target holds one sample per host pixel (an antialiased one at its
+sample grid), so the coverage is made in the fragment program: colour 0's
+alpha against a 2x2 ordered threshold over the pixel position. The bit is
+part of the pipeline state and shows in the pass dump's draws.txt with the
+register (a2c, aa).
+(4) a fragment program that fetched from a depth-comparison unit with
+TXB, TXL, TXD, TEXBEM or TXPBEM was refused and its draws dropped
+("unsupported depth comparison fetch", 9-13 programs a run in Gran
+Turismo 6's drive). TEXBEM and TXPBEM become TEX and TXP (0062), which
+already compare; TXB, TXL and TXD now compare through the same helper, at
+level 0.
+(5) a cube map texture at a colour surface bound that 2D surface into the
+cube slot (on Metal a validation failure, sampled as nothing defined).
+Gran Turismo 6 renders a 32x32 FP16 environment cube face by face into
+six targets 0x4000 apart (0x04AC0000...) and samples it in the drive's
+scene pass. When the six faces (at rsx_texture_cube_face_stride, the
+texture's pitch, one size and a compatible format) are colour surfaces,
+the engine binds a cube copied from them through a new optional backend
+call, color_snapshot_cube (pass-dump source 'C', counted); otherwise the
+cube is a guest upload. Metal implements it with one copy per face into
+the cube's slices (the snapshot record's sc[2]); its surface_view keeps a
+cube a cube.
+Reference: RPCS3's behaviour only, no emulator code: its fragment
+programs emulate alpha to coverage where the host cannot (a discard
+against a per-pixel threshold; RPCS3's threshold is random, this one is
+ordered), and its decompiler gives shadow fetches with LOD a comparison.
+RPCS3's texture cache also gathers a cube map from six colour surfaces
+(create_cubemap_gather), the behaviour (5) follows (credited in batch 6,
+review M-5; (5)'s face addresses come from the cube layout,
+rsx_texture_cube_face_stride).
+Tests: libs/video/tests/test_color_feedback_engine.c (the recency and
+in-step guards and the count, failed with the guards disabled; GT6's FP16
+tile at a row of an FP16 surface, an RGBA8 texture inside it, the
+innermost of two surfaces; alpha to coverage makes its own pipeline with
+the threshold, failed with it disabled; a cube of six surfaces binds one
+cube copy of the faces in order, a missing face or no backend call is a
+guest upload, failed before); test_metal_color_snapshot_region.m (new; the
+copy starts at the rectangle's origin, failed with the origin forced to
+0, 0; a rectangle past the edge is refused when recorded; six faces make
+a cube whose slices hold them in order, and its view is a cube);
+test_fp_decompiler.c (the coverage text); test_shadow_metadata.c (the five
+fetches compare, failed before: they were refused).
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -62,6 +62,7 @@
+ 
+ #define M_ALPHA_TEST_ENABLE   0x0304
+ #define M_ALPHA_FUNC          0x0308
++#define M_AA_CONTROL          0x1D7C
+ #define M_ALPHA_REF           0x030C
+ #define M_BLEND_ENABLE        0x0310
+ #define M_BLEND_SFACTOR       0x0314
+@@ -109,6 +110,7 @@
+     u32 feedback;          /* last immutable own-target copy, engine-owned */
+     u32 feedback_rect;     /* last top-left rectangle copy (eng_color_feedback_subrect) */
+     u64 color_serial;       /* g.write_serial of the last colour write, or 0 */
++    u32 write_frame;        /* g.frames of that write                        */
+     int guest_dirty;        /* rendered since guest memory last got a copy   */
+     u32 last_use;           /* g.frames when last bound, sampled or presented */
+     u64 guest_tag;          /* sampled guest words when last in step (D85)   */
+@@ -207,6 +209,13 @@
+     int color_target_set;   /* the title has selected a colour target itself */
+     u32 last_rect_w, last_rect_h;   /* the last present_rect's size (0: none) */
+     u32 last_flip_buffer;
++    /* Reads of part of another colour surface (D87), counted for the run's
++     * log (eng_surface_reads_log): s top-left copies; i copies of a
++     * rectangle inside a surface; and the i reads left to guest memory
++     * because the surface was not drawn recently (stale), guest memory
++     * already holds what it drew (in_step), or the copy failed. */
++    u64 reads_s, reads_i, reads_i_stale, reads_i_in_step, reads_i_failed;
++    u64 reads_cube;         /* cube maps made of six colour surfaces (C)  */
+     u64 write_serial;       /* orders colour and depth writes to one address */
+ 
+     /* staging: decoded texture levels, the constant blocks, the index list */
+@@ -368,6 +377,7 @@
+     rs->bs_zfail     = rsx_dsp_reg(rsx, M_BACK_STENCIL_OP_ZFAIL);
+     rs->bs_zpass     = rsx_dsp_reg(rsx, M_BACK_STENCIL_OP_ZPASS);
+     rs->depth_bounds_test = rsx_dsp_reg(rsx, M_DEPTH_BOUNDS_ENABLE) & 1;
++    rs->alpha_to_coverage = (rsx_dsp_reg(rsx, M_AA_CONTROL) >> 4) & 1;
+ }
+ 
+ u64 rsx_draw_engine_hash_render_state(const rsx_be_render_state* rs, u64 hash)
+@@ -410,6 +420,7 @@
+     ENG_HASH_FIELD(bs_zfail);
+     ENG_HASH_FIELD(bs_zpass);
+     ENG_HASH_FIELD(depth_bounds_test);
++    ENG_HASH_FIELD(alpha_to_coverage);
+ #undef ENG_HASH_FIELD
+     return hash;
+ }
+@@ -1740,6 +1751,7 @@
+     const u64 serial = ++g.write_serial;
+     for (u32 i = 0; i < n_targets; i++) {
+         g.surfaces[targets[i]].color_serial = serial;
++        g.surfaces[targets[i]].write_frame = g.frames;
+         g.surfaces[targets[i]].guest_dirty = 1;
+     }
+ }
+@@ -2237,6 +2249,12 @@
+         if (fi > 0 && rs->alpha_test_enable &&
+             rsx_fp_apply_alpha_test_buffered(s_ps_hlsl, sizeof s_ps_hlsl,
+                                              rs->alpha_func) < 0)
++            fi = -1;
++        /* Alpha to coverage: every engine target holds one sample per host
++         * pixel (an antialiased one at its sample grid), so the coverage is
++         * made in the program (rsx_fp_apply_alpha_to_coverage). */
++        if (fi > 0 && rs->alpha_to_coverage &&
++            rsx_fp_apply_alpha_to_coverage(s_ps_hlsl, sizeof s_ps_hlsl) < 0)
+             fi = -1;
+     }
+     if (vi > 0 && fi > 0)
+@@ -2686,10 +2704,54 @@
+         *y = row;
+     }
+     return best;
++}
++
++/* The six colour surfaces holding the faces of linear cube map `t`, one level,
++ * at its pitch, each at least the texture's size and all of one size and a
++ * format the texture reads as is: their slots in face order, 1; or 0. The
++ * faces follow each other at rsx_texture_cube_face_stride. Gran Turismo 6
++ * renders a 32x32 FP16 environment cube into six targets 0x4000 apart
++ * (0x04AC0000...) and samples it in the drive's scene pass. */
++static int eng_sampled_cube_faces(const rsx_dsp_texture* t, u32 slots[6])
++{
++    if (!t->cubemap || t->dimension != 2 || t->mipmaps > 1 || !(t->format & 0x20u) ||
++        !t->width || t->width != t->height || !t->pitch) return 0;
++    const u32 base = t->format & 0x9fu;
++    const u32 stride = rsx_texture_cube_face_stride(t->format, t->width, t->height, 1u, t->pitch);
++    if (!stride) return 0;
++    for (u32 f = 0; f < 6; f++) {
++        const u32 at = t->offset + f * stride;
++        u32 found = ENG_INVALID;
++        for (u32 i = 0; i < g.n_surfaces && found == ENG_INVALID; i++) {
++            const eng_surface* s = &g.surfaces[i];
++            if (!s->handle || s->location != t->location || s->offset != at ||
++                s->pitch != t->pitch || s->aa_grid > 0x101u ||
++                s->w < t->width || s->h < t->height) continue;
++            int ok = 0;
++            switch (s->fmt) {
++            case RSX_BE_FMT_R8G8B8A8:      ok = base == 0x85u; break;
++            case RSX_BE_FMT_R16G16B16A16F: ok = base == 0x9au; break;
++            case RSX_BE_FMT_R32G32B32A32F: ok = base == 0x9bu; break;
++            case RSX_BE_FMT_R32F:          ok = base == 0x9cu; break;
++            default: break;
++            }
++            if (ok) found = i;
++        }
++        if (found == ENG_INVALID) return 0;
++        if (f && (g.surfaces[found].w != g.surfaces[slots[0]].w ||
++                  g.surfaces[found].h != g.surfaces[slots[0]].h ||
++                  g.surfaces[found].fmt != g.surfaces[slots[0]].fmt)) return 0;
++        slots[f] = found;
++    }
++    return 1;
+ }
+ 
+ static void pd_drop(const char* why);
+ 
++/* How many frames after its last draw a colour surface still answers a read
++ * of a rectangle inside it (eng_surface_containing): this frame or the last. */
++#define ENG_REGION_RECENT_FRAMES 1u
++
+ static u32 eng_color_feedback_failure(u32 unit, const eng_surface* s,
+                                        const rsx_dsp_texture* t)
+ {
+@@ -2720,8 +2782,8 @@
+  * reinterpreted, S a colour surface sampled directly, s a copy of a smaller
+  * texture's top-left rectangle of another colour surface, i a copy of the
+  * rectangle of a colour surface that holds the texture's address past its
+- * start, Z a depth snapshot found
+- * by address alone, G guest memory. */
++ * start, C a cube map copied from six colour surfaces (0064), Z a depth
++ * snapshot found by address alone, G guest memory. */
+ static char s_bind_src[RSX_BE_MAX_TEXTURES];
+ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+                               u32 current_zslot, u32 tex_used,
+@@ -2851,6 +2913,29 @@
+             s_bind_src[u] = 'R';
+             continue;
+         }
++        /* A cube map at a colour surface: a 2D surface in a cube slot samples
++         * nothing defined (on Metal a validation failure), so either the six
++         * faces become one cube copy (C) or the cube is a guest upload. */
++        if (sampled >= 0 && t.cubemap) {
++            u32 faces[6], handles[6];
++            if (g.be->color_snapshot_cube && eng_sampled_cube_faces(&t, faces)) {
++                for (u32 f = 0; f < 6; f++) handles[f] = g.surfaces[faces[f]].handle;
++                eng_surface* f0 = &g.surfaces[faces[0]];
++                const u32 copy = g.be->color_snapshot_cube(g.be->user, handles, t.width, t.height,
++                                                           f0->w, f0->h);
++                if (copy) {
++                    g.reads_cube++;
++                    if (f0->feedback_rect) g.be->texture_release(g.be->user, f0->feedback_rect);
++                    f0->feedback_rect = copy;
++                    const u32 view = g.be->surface_view
++                        ? g.be->surface_view(g.be->user, copy, t.remap & 0xFFFFu, t.format) : 0;
++                    textures[u] = view ? view : copy;
++                    s_bind_src[u] = 'C';
++                    continue;
++                }
++            }
++            sampled = -1;
++        }
+         if (sampled >= 0) {
+             /* A texture smaller than the surface at its address reads the
+              * surface's top-left w x h, not the whole surface: bound whole,
+@@ -2867,6 +2952,7 @@
+                 const u32 copy = g.be->color_snapshot_rect(g.be->user, ss->handle,
+                                                            t.width, t.height, ss->w, ss->h);
+                 if (copy) {
++                    g.reads_s++;
+                     if (ss->feedback_rect) g.be->texture_release(g.be->user, ss->feedback_rect);
+                     ss->feedback_rect = copy;
+                     src = copy;
+@@ -2900,12 +2986,25 @@
+         if (surface_at < 0 && zsrc < 0 && !compressed && g.be->color_snapshot_region) {
+             u32 rx = 0, ry = 0;
+             const int in = eng_surface_containing(&t, &rx, &ry);
+-            if (in >= 0) {
+-                eng_surface* cs = &g.surfaces[in];
+-                cs->last_use = g.frames;
++            eng_surface* cs = in >= 0 ? &g.surfaces[in] : NULL;
++            /* Only while the surface is what the memory holds: drawn in this
++             * frame or the last (a surface tracked long ago still claims its
++             * largest extent, which the CPU or an SPU may have reused since),
++             * and not yet stored to guest memory (once stored, guest memory
++             * holds the same pixels or a newer write, so it is the source). */
++            if (cs && (!cs->color_serial || g.frames - cs->write_frame > ENG_REGION_RECENT_FRAMES)) {
++                g.reads_i_stale++;
++                cs = NULL;
++            } else if (cs && !cs->guest_dirty) {
++                g.reads_i_in_step++;
++                cs = NULL;
++            }
++            if (cs) {
+                 const u32 copy = g.be->color_snapshot_region(g.be->user, cs->handle, rx, ry,
+                                                              t.width, t.height, cs->w, cs->h);
++                if (!copy) g.reads_i_failed++;
+                 if (copy) {
++                    g.reads_i++;
+                     if (cs->feedback_rect) g.be->texture_release(g.be->user, cs->feedback_rect);
+                     cs->feedback_rect = copy;
+                     const u32 view = g.be->surface_view
+@@ -3231,10 +3330,11 @@
+                 dvp.translate[0], dvp.translate[1], dsf.clip_x, dsf.clip_y, dsf.clip_w,
+                 dsf.clip_h, rsx_dsp_reg(&g.rsx, 0x02B8));
+         fprintf(s_pd.draws_log, "pass %03u draw %u: pipe %u cmask %08X blend %u %X/%X"
+-                " dt %u dw %u at %u st %u %X/%X/%X wm %02X |", s_pd.pass, s_pd.draws,
++                " dt %u dw %u at %u st %u %X/%X/%X wm %02X a2c %u aa %08X |", s_pd.pass, s_pd.draws,
+                 pipeline, rs->color_mask, rs->blend_enable, rs->sf_rgb, rs->df_rgb,
+                 rs->depth_test, rs->depth_write, rs->alpha_test_enable, rs->stencil_enable,
+-                rs->s_fail, rs->s_zfail, rs->s_zpass, rs->s_write_mask);
++                rs->s_fail, rs->s_zfail, rs->s_zpass, rs->s_write_mask, rs->alpha_to_coverage,
++                rsx_dsp_reg(&g.rsx, M_AA_CONTROL));
+         if (rsx_dsp_reg(&g.rsx, M_POLY_OFFSET_FILL) & 1u) {
+             const u32 f = rsx_dsp_reg(&g.rsx, M_POLY_OFFSET_FACTOR);
+             const u32 b = rsx_dsp_reg(&g.rsx, M_POLY_OFFSET_BIAS);
+@@ -3778,6 +3878,19 @@
+     return eng_current_surface();
+ }
+ 
++/* The running totals of reads of part of another colour surface (D87), one
++ * stderr line every ENG_SURFACE_READS_EVERY presents, uncapped; the harness
++ * reports the last one (boot_game.py, surface_reads). */
++#define ENG_SURFACE_READS_EVERY 600u
++static void eng_surface_reads_log(void)
++{
++    fprintf(stderr, "[rsx engine] surface reads after %u frames: s %llu i %llu,"
++                    " i to guest memory: stale %llu in_step %llu failed %llu, cube %llu\n",
++            g.frames, (unsigned long long)g.reads_s, (unsigned long long)g.reads_i,
++            (unsigned long long)g.reads_i_stale, (unsigned long long)g.reads_i_in_step,
++            (unsigned long long)g.reads_i_failed, (unsigned long long)g.reads_cube);
++}
++
+ static void eng_present(u32 buffer_id)
+ {
+     if (!g.ready) return;
+@@ -3828,6 +3941,7 @@
+         g.be->present(g.be->user, ps->handle);
+     }
+     g.frames++;
++    if (g.frames % ENG_SURFACE_READS_EVERY == 0) eng_surface_reads_log();
+     g.last_guest_draws = g.guest_draws;
+     g.guest_draws = 0;
+ }
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -96,6 +96,10 @@
+     u32 depth_bounds_test;          /* SET_DEPTH_BOUNDS_TEST_ENABLE */
+     u32 s_func, s_func_mask, s_write_mask, s_fail, s_zfail, s_zpass;
+     u32 bs_func, bs_fail, bs_zfail, bs_zpass;
++    /* SET_ANTI_ALIASING_CONTROL (0x1D7C) bit 4: colour 0's alpha sets the
++     * draw's sample coverage. Last, so a backend that builds the struct
++     * itself and never sets it keeps the old behaviour. */
++    u32 alpha_to_coverage;
+ } rsx_be_render_state;
+ 
+ /* submit_and_wait reasons, for a backend that wants to log or count them. */
+@@ -319,6 +323,14 @@
+      * memory. Appended last so existing initialisers are unchanged. */
+     u32 (*color_snapshot_region)(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
+                                  u32 full_w, u32 full_h);
++
++    /* Optional. A cube texture whose six faces (+X, -X, +Y, -Y, +Z, -Z) are
++     * copies of the top-left w x h of six colour surfaces of one size
++     * (full_w x full_h) and format, copied in command order like
++     * color_snapshot: a cube map the title rendered face by face. 0 when it
++     * cannot; NULL leaves such a cube to guest memory. Appended last. */
++    u32 (*color_snapshot_cube)(void* user, const u32 faces[6], u32 w, u32 h,
++                               u32 full_w, u32 full_h);
+ } rsx_draw_backend;
+ 
+ /* ---- the engine --------------------------------------------------------- */
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -742,14 +742,11 @@
+         u32 opcode    = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT;
+         u32 input_src = (w0 & FP_INPUT_SRC_MASK) >> FP_INPUT_SRC_SHIFT;
+         u32 tex_unit  = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT;
+-        if (!(w2 & FP_BRANCH) && shadow && shadow[tex_unit].enabled &&
+-            (opcode == OP_TXB || opcode == OP_TXL || opcode == OP_TXD ||
+-             opcode == OP_TEXBEM || opcode == OP_TXPBEM)) {
+-            static u32 n_fetch_errors;
+-            if (PS3_LOG_FIRST(n_fetch_errors, 32))
+-                fprintf(stderr, "[RSX fp] unsupported depth comparison fetch on texture unit %u\n", tex_unit);
+-            return -1;
+-        }
++        /* A depth-comparison unit answers every fetch through its compare
++         * helper (fp_shadow_helper): TEXBEM and TXPBEM become TEX and TXP
++         * below, and TXB, TXL and TXD compare at level 0 (the helper's
++         * level; GT6's shadow maps have one). Before 0064 these four were
++         * refused and their draws dropped. */
+         int is_branch = (w2 & FP_BRANCH) ? 1 : 0;
+ 
+         /* Execution condition (exec_if) + condition-code write (set_cond).
+@@ -1019,6 +1016,10 @@
+                          tex_unit, tex_unit, a, a);
+             break;
+         case OP_TXB: case OP_TXL: {
++            if (shadow && shadow[tex_unit].enabled) {
++                snprintf(rhs, sizeof(rhs), "_rsx_shadow%u((%s).xyz)", tex_unit, a);
++                break;
++            }
+             /* Biased / explicit-LOD sample; bias or LOD is src1.x (RPCS3
+              * TEXTURE_SAMPLE2D_BIAS / _LOD). GH3's fret buttons and fret lines
+              * are TXB: unhandled, they sampled nothing and output alpha 0. */
+@@ -1031,6 +1032,10 @@
+             break;
+         }
+         case OP_TXD: {
++            if (shadow && shadow[tex_unit].enabled) {
++                snprintf(rhs, sizeof(rhs), "_rsx_shadow%u((%s).xyz)", tex_unit, a);
++                break;
++            }
+             /* Gradient fetch: src1 is d/dx and src2 d/dy of the coordinate
+              * (RPCS3 TEXTURE_SAMPLE_GRAD, behaviour only). */
+             const int cube = (tex_sep_mask >> tex_unit) & 1u;   /* cube or volume: xyz */
+@@ -1592,6 +1597,46 @@
+     return 1;
+ }
+ 
++int rsx_fp_apply_alpha_to_coverage(char* hlsl, u32 out_size)
++{
++    if (!hlsl || out_size == 0)
++        return -1;
++    char* marker = NULL;
++    for (char* p = strstr(hlsl, "    return "); p;
++         p = strstr(p + 1, "    return "))
++        marker = p;
++    if (!marker || !strstr(hlsl, "SV_POSITION"))
++        return -1;
++    char* expression = marker + strlen("    return ");
++    char* terminator = strstr(expression, ";\n}\n");
++    if (!terminator || terminator == expression ||
++        (size_t)(terminator - expression) >= 96)
++        return -1;
++    char output[96];
++    memcpy(output, expression, (size_t)(terminator - expression));
++    output[terminator - expression] = '\0';
++    const int mrt = fp_returns_struct(hlsl);
++    char suffix[640];
++    const int n = snprintf(suffix, sizeof(suffix),
++        "    %s _rsx_a2c_out = %s;\n"
++        "    {\n"
++        "        const uint2 _rsx_a2c_p = uint2(input.position.xy);\n"
++        "        const float _rsx_a2c_t = (_rsx_a2c_p.x & 1u)\n"
++        "            ? ((_rsx_a2c_p.y & 1u) ? 0.375 : 0.625)\n"
++        "            : ((_rsx_a2c_p.y & 1u) ? 0.875 : 0.125);\n"
++        "        if (!(%s.a > _rsx_a2c_t)) discard;\n"
++        "    }\n"
++        "    return _rsx_a2c_out;\n}\n",
++        mrt ? "PSOutput" : "float4", output, mrt ? "_rsx_a2c_out.t0" : "_rsx_a2c_out");
++    if (n < 0 || (u32)n >= sizeof(suffix))
++        return -1;
++    const size_t prefix = (size_t)(marker - hlsl);
++    if (prefix + (size_t)n + 1 > out_size)
++        return -1;
++    memcpy(marker, suffix, (size_t)n + 1);
++    return 1;
++}
++
+ /* --- kept from this tree when adopting the newer decompiler ---------------
+  * rsx_d3d12_backend.c calls both of these: extract_consts feeds the per-draw
+  * fp_k[] slots, code_hash keys the PSO cache on the ucode rather than the
+diff --git a/libs/video/rsx_fp_decompiler.h b/libs/video/rsx_fp_decompiler.h
+--- a/libs/video/rsx_fp_decompiler.h
++++ b/libs/video/rsx_fp_decompiler.h
+@@ -174,6 +174,14 @@
+  * against fp_alpha.x from PSConstants instead of embedding a numeric value. */
+ int rsx_fp_apply_alpha_test_buffered(
+     char* hlsl, u32 out_size, u32 func);
++
++/* Alpha to coverage (SET_ANTI_ALIASING_CONTROL bit 4) where the target holds
++ * one sample per host pixel, so the backend's own coverage cannot do it: the
++ * fragment is kept where colour 0's alpha is above a 2x2 ordered threshold
++ * over the pixel position (1/8, 5/8, 7/8, 3/8), so alpha a covers about a of
++ * the pixels, 0 none and 1 all. Returns 1 when applied, -1 on a program text
++ * not in the decompiler's form or too long for out_size. */
++int rsx_fp_apply_alpha_to_coverage(char* hlsl, u32 out_size);
+ 
+ /* Plan one 256-byte-aligned allocation in a fence-retired PS constant ring.
+  * Returns 1 when it fits, 0 when the caller must submit/wait/reset first, and
+diff --git a/libs/video/rsx_metal_backend.m b/libs/video/rsx_metal_backend.m
+--- a/libs/video/rsx_metal_backend.m
++++ b/libs/video/rsx_metal_backend.m
+@@ -3157,11 +3157,13 @@
+     if (s_eng_view_count >= ENG_MAX_VIEWS) return 0;
+     u8 sel[4];
+     rsx_texture_component_remap(remap, rsx_format & 0x9Fu, sel);
++    /* A cube copy (eng_color_snapshot_cube) keeps its six faces. */
++    const int cube = [t textureType] == MTLTextureTypeCube;
+     id<MTLTexture> v =
+         [t newTextureViewWithPixelFormat:[t pixelFormat]
+-                             textureType:MTLTextureType2D
++                             textureType:cube ? MTLTextureTypeCube : MTLTextureType2D
+                                   levels:NSMakeRange(0, 1)
+-                                  slices:NSMakeRange(0, 1)
++                                  slices:NSMakeRange(0, cube ? 6 : 1)
+                                  swizzle:MTLTextureSwizzleChannelsMake(
+                                              swizzle_sel(sel[1]), swizzle_sel(sel[2]),
+                                              swizzle_sel(sel[3]), swizzle_sel(sel[0]))];
+@@ -3230,15 +3232,63 @@
+                                      u32 full_w, u32 full_h)
+ {
+     id<MTLTexture> src = eng_obj(surface);
+-    if (!src || !full_w || !full_h || x + w > full_w || y + h > full_h) { s_eng_dropped++; return 0; }
++    if (!src || !full_w || !full_h || !w || !h || x + w > full_w || y + h > full_h) {
++        s_eng_dropped++; return 0;
++    }
++    /* The origin and size scaled as eng_color_snapshot_rect scales the size;
++     * checked here, where a refusal still leaves the engine its guest-memory
++     * upload, not at encode, where the bound copy would stay blank (D87). */
++    const u32 sx = (u32)(((u64)x * [src width]) / full_w);
++    const u32 sy = (u32)(((u64)y * [src height]) / full_h);
++    const u64 dw = MAX((u64)1, ((u64)w * [src width]) / full_w);
++    const u64 dh = MAX((u64)1, ((u64)h * [src height]) / full_h);
++    if (sx + dw > [src width] || sy + dh > [src height]) { s_eng_dropped++; return 0; }
+     const u32 copy = eng_color_snapshot_rect(user, surface, w, h, full_w, full_h);
+     if (!copy) return 0;
+     EngRecord* r = &s_eng_rec[s_eng_rec_count - 1];
+-    r->sc[0] = (u32)(((u64)x * [src width]) / full_w);
+-    r->sc[1] = (u32)(((u64)y * [src height]) / full_h);
++    r->sc[0] = sx;
++    r->sc[1] = sy;
+     return copy;
+ }
+ 
++/* A cube of the six faces' top-left w x h (full_w x full_h is each whole
++ * face surface, all of one size and format), scaled like
++ * eng_color_snapshot_rect; one copy record per face, sc[2] its slice. */
++static u32 eng_color_snapshot_cube(void* user, const u32 faces[6], u32 w, u32 h,
++                                   u32 full_w, u32 full_h)
++{
++    (void)user;
++    if (!faces || !w || !h || !full_w || !full_h || w > full_w || h > full_h ||
++        s_eng_rec_count + 6u > ENG_MAX_RECORDS) { s_eng_dropped++; return 0; }
++    id<MTLTexture> first = eng_obj(faces[0]);
++    if (!first) { s_eng_dropped++; return 0; }
++    for (u32 f = 0; f < 6; f++) {
++        id<MTLTexture> src = eng_obj(faces[f]);
++        if (!src || [src textureType] != MTLTextureType2D || [src sampleCount] != 1 ||
++            [src pixelFormat] != [first pixelFormat] || [src width] != [first width] ||
++            [src height] != [first height]) { s_eng_dropped++; return 0; }
++    }
++    const NSUInteger dw = MAX((NSUInteger)1, (NSUInteger)(((u64)w * [first width]) / full_w));
++    const NSUInteger dh = MAX((NSUInteger)1, (NSUInteger)(((u64)h * [first height]) / full_h));
++    if (dw != dh) { s_eng_dropped++; return 0; }
++    MTLTextureDescriptor* td =
++        [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:[first pixelFormat]
++                                                              size:dw mipmapped:NO];
++    td.storageMode = MTLStorageModePrivate;
++    td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
++    const u32 copy = eng_obj_add([s_dev newTextureWithDescriptor:td]);
++    if (!copy) { s_eng_dropped++; return 0; }
++    for (u32 f = 0; f < 6; f++) {
++        EngRecord* r = &s_eng_rec[s_eng_rec_count++];
++        memset(r, 0, sizeof *r);
++        r->kind = ENG_REC_COLOR_SNAPSHOT;
++        r->rt[0] = faces[f];
++        r->resolve_dst = copy;
++        r->sc[2] = f;
++    }
++    return copy;
++}
++
+ static u32 eng_depth_target_create(void* user, u32 w, u32 h)
+ {
+     (void)user;
+@@ -3977,9 +4027,21 @@
+             /* dst is the whole target, or its top-left rectangle
+              * (eng_color_snapshot_rect). */
+             /* sc[0], sc[1]: the rectangle's origin in the source
+-             * (eng_color_snapshot_region); 0, 0 otherwise. */
++             * (eng_color_snapshot_region); 0, 0 otherwise. sc[2]: the
++             * destination slice, a cube face (eng_color_snapshot_cube). */
+             if (!src || !dst || r->sc[0] + [dst width] > [src width] ||
+-                r->sc[1] + [dst height] > [src height] || [src pixelFormat] != [dst pixelFormat]) {
++                r->sc[1] + [dst height] > [src height] || [src pixelFormat] != [dst pixelFormat] ||
++                r->sc[2] >= ([dst textureType] == MTLTextureTypeCube ? 6u : 1u)) {
++                /* The copy is already bound to its draw: it is sampled blank.
++                 * The snapshot calls check the same bounds when they record,
++                 * so this is not expected; say so when it happens. */
++                static u32 logs;
++                if (PS3_LOG_FIRST(logs, 8))
++                    fprintf(stderr, "[metal engine] colour snapshot dropped at encode, its"
++                                    " texture stays blank: source %lux%lu, copy %lux%lu at %u,%u\n",
++                            (unsigned long)(src ? [src width] : 0), (unsigned long)(src ? [src height] : 0),
++                            (unsigned long)(dst ? [dst width] : 0), (unsigned long)(dst ? [dst height] : 0),
++                            r->sc[0], r->sc[1]);
+                 s_eng_dropped++; continue;
+             }
+             id<MTLBlitCommandEncoder> copy = [cb blitCommandEncoder];
+@@ -3988,7 +4050,7 @@
+             [copy copyFromTexture:src sourceSlice:0 sourceLevel:0
+                    sourceOrigin:MTLOriginMake(r->sc[0], r->sc[1], 0)
+                      sourceSize:MTLSizeMake([dst width], [dst height], 1)
+-                      toTexture:dst destinationSlice:0 destinationLevel:0
++                      toTexture:dst destinationSlice:r->sc[2] destinationLevel:0
+               destinationOrigin:MTLOriginMake(0, 0, 0)];
+             [copy endEncoding];
+             continue;
+@@ -4662,6 +4724,7 @@
+     .color_snapshot       = eng_color_snapshot,
+     .color_snapshot_rect  = eng_color_snapshot_rect,
+     .color_snapshot_region = eng_color_snapshot_region,
++    .color_snapshot_cube   = eng_color_snapshot_cube,
+     .depth_as_color       = eng_depth_as_color,
+     .pipeline_create      = eng_pipeline_create,
+     .pipeline_release     = eng_pipeline_release,
+diff --git a/libs/video/tests/test_color_feedback_engine.c b/libs/video/tests/test_color_feedback_engine.c
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -15,8 +15,13 @@
+ static unsigned rect_copies; static u32 rect_w, rect_h, rect_fw, rect_fh;
+ static u32 rect_seen, rect_src;
+ static unsigned region_copies; static u32 region_x, region_y, region_w, region_h;
+-static u32 snap_region(void* user,u32 src,u32 x,u32 y,u32 w,u32 h,u32 fw,u32 fh){(void)user;(void)src;(void)fw;(void)fh;region_copies++;region_x=x;region_y=y;region_w=w;region_h=h;return stub_handle();}
++static u32 region_src;
++static u32 snap_region(void* user,u32 src,u32 x,u32 y,u32 w,u32 h,u32 fw,u32 fh){(void)user;(void)fw;(void)fh;region_src=src;region_copies++;region_x=x;region_y=y;region_w=w;region_h=h;return stub_handle();}
+ static u32 snap_rect(void* user,u32 src,u32 w,u32 h,u32 fw,u32 fh){(void)user;rect_src=src;rect_copies++;rect_w=w;rect_h=h;rect_fw=fw;rect_fh=fh;return rect_seen=stub_handle();}
++static unsigned cube_copies; static u32 cube_faces[6], cube_w, cube_fw;
++static u32 snap_cube(void* user,const u32 faces[6],u32 w,u32 h,u32 fw,u32 fh){(void)user;(void)h;(void)fh;cube_copies++;memcpy(cube_faces,faces,sizeof cube_faces);cube_w=w;cube_fw=fw;return stub_handle();}
++static char a2c_ps[65536];
++static u32 a2c_pipeline(void* u,const char* vs,const char* ps,const rsx_be_render_state* rs,const rsx_vertex_layout_plan* l,u32 stride,rsx_be_format f,u32 n){snprintf(a2c_ps,sizeof a2c_ps,"%s",ps);return stub_pipeline_create(u,vs,ps,rs,l,stride,f,n);}
+ static void rejection(u32 method,u32 value){up();m(method,value);draw_triangle();T(!stub.n_draw&&copies==0,"unsupported layout rejects before draw or copy");down();}
+ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+  up();draw_triangle();T(copies==1&&stub.n_draw==1,"own target snapshots before emitted draw");T(source_seen==stub.bound_surface&&snapshot_seen==stub.bound_tex[0]&&source_seen!=snapshot_seen,"own target binds distinct copied texture");T(stub.n_texture_create==0,"own target avoids stale guest upload");u32 prior=snapshot_seen;draw_triangle();T(copies==2&&snapshot_seen!=prior&&!stub.alive[prior],"next draw has fresh copy and retires old one");u32 last=snapshot_seen;down();T(!stub.alive[last],"shutdown releases last copy");
+@@ -62,6 +67,25 @@
+   T(region_copies==1&&region_x==32&&region_y==16&&region_w==64&&region_h==32&&s_bind_src[0]=='i'&&stub.n_texture_create==before,"a texture inside another surface binds a copy of that rectangle");
+   m(0x1840,512);draw_triangle();T(region_copies==1&&s_bind_src[0]=='G',"at another pitch it is a guest upload");
+   feedback_backend.color_snapshot_region=NULL;m(0x1840,1024);draw_triangle();T(region_copies==1&&s_bind_src[0]=='G',"without the backend call it is a guest upload");down();}
++ /* The reads inside a surface are counted, and only taken while the surface is what that
++  * memory holds (review M-1): drawn in this frame or the last, and not yet stored to guest
++  * memory; otherwise guest memory is the source. */
++ {up();feedback_backend.color_snapshot_region=snap_region;draw_triangle();u32 tr[4];eng_current_target_set(tr);const u32 inner=tr[0];m(M_COLOR_A_OFFSET,0x50000);region_copies=0;
++  m(M_TEX_UNIT+0x00,0x40000+16*1024+32*4);m(M_TEX_UNIT+0x18,(64<<16)|32);draw_triangle();T(region_copies==1&&s_bind_src[0]=='i'&&g.reads_i==1,"a read inside a surface is counted");
++  g.frames+=2;draw_triangle();T(region_copies==1&&s_bind_src[0]=='G'&&g.reads_i_stale==1,"a surface not drawn in this frame or the last is left to guest memory, and counted");
++  g.surfaces[inner].write_frame=g.frames;g.surfaces[inner].guest_dirty=0;draw_triangle();T(region_copies==1&&s_bind_src[0]=='G'&&g.reads_i_in_step==1,"a surface already stored to guest memory is left to guest memory, and counted");
++  g.surfaces[inner].guest_dirty=1;draw_triangle();T(region_copies==2&&s_bind_src[0]=='i'&&g.reads_i==2,"drawn and not stored, it is read again");down();}
++ /* GT6's own case (review M-2): an FP16 surface at pitch 1024 (128 pixels a row) holds a
++  * 64x32 FP16 tile at row 16, column 0; an RGBA8 texture there does not read it; and of two
++  * surfaces holding the address the innermost wins. */
++ {up();feedback_backend.color_snapshot_region=snap_region;m(M_SURFACE_FORMAT,0x14B);m(M_TEX_UNIT+0x00,0xA0000);draw_triangle();T(stub.n_draw==1,"the FP16 surface is drawn");u32 tr[4];eng_current_target_set(tr);const u32 fp16=g.surfaces[tr[0]].handle;m(M_COLOR_A_OFFSET,0x90000);region_copies=0;
++  m(M_TEX_UNIT+0x00,0x40000+16*1024);m(M_TEX_UNIT+4,1|(2<<4)|(0xBA<<8)|(1<<16));m(M_TEX_UNIT+0x18,(64<<16)|32);draw_triangle();
++  T(region_copies==1&&region_src==fp16&&region_x==0&&region_y==16&&region_w==64&&region_h==32&&s_bind_src[0]=='i',"an FP16 tile at a row of an FP16 surface binds that rectangle");
++  m(M_TEX_UNIT+0x18,(129<<16)|32);draw_triangle();T(region_copies==1&&s_bind_src[0]=='G',"an FP16 tile wider than the pitch holds is a guest upload");
++  m(M_TEX_UNIT+0x18,(64<<16)|32);m(M_TEX_UNIT+4,1|(2<<4)|(0xA5<<8)|(1<<16));draw_triangle();T(region_copies==1&&s_bind_src[0]=='G',"an RGBA8 texture inside an FP16 surface is a guest upload");down();}
++ {up();feedback_backend.color_snapshot_region=snap_region;draw_triangle();m(M_COLOR_A_OFFSET,0x48000);draw_triangle();u32 tr[4];eng_current_target_set(tr);const u32 second=g.surfaces[tr[0]].handle;m(M_COLOR_A_OFFSET,0x90000);region_copies=0;
++  m(M_TEX_UNIT+0x00,0x48000+8*1024+4*4);m(M_TEX_UNIT+0x18,(64<<16)|32);draw_triangle();
++  T(region_copies==1&&region_src==second&&region_x==4&&region_y==8,"of two surfaces holding the address the innermost is read");down();}
+  /* A rectangle whose rows fit the pitch reads the target's top-left even when the tracked
+   * surface is wider than that pitch holds at this format: GT6 renders FP16 into a 2048x2176
+   * target first made as RGBA8 at pitch 8192 (1024 FP16 pixels a row), then samples 576x324
+@@ -91,4 +115,20 @@
+   memset(vm_base+GUEST_LOCAL_EA+0x40000u+48u*1024u+96u*4u,0x3C,8);rsx_draw_engine_guest_wrote(RSX_LOCATION_LOCAL,0x40000,1024,256,128);T(g_written.n==2,"an NV3089 write into a display buffer is pushed into its surface");
+   draw_triangle();T(g_written.n==2,"a pushed write is not taken again at the next bind, over the draws since");
+   m(M_COLOR_A_OFFSET,0x50000);eng_current_target_set(tr);memset(vm_base+GUEST_LOCAL_EA+0x50000u+48u*1024u+96u*4u,0x7F,8);draw_triangle();T(g_written.n==2,"a surface that is not a display buffer is not reloaded");down();}
++ /* SET_ANTI_ALIASING_CONTROL bit 4, alpha to coverage (0064): the program gets the coverage
++  * threshold and the state is a pipeline of its own; without the bit nothing changes. */
++ {up();feedback_backend.pipeline_create=a2c_pipeline;{u8 vp[16];rsx_test_vp_mov_out(vp,0,RSX_TEST_VP_SWZ_IDENT,0,1);m(0x1E9C,0);for(u32 i=0;i<4;i++){u32 w;memcpy(&w,vp+i*4,4);m(0xB80+i*4,w);}m(0x1EA0,0);}rsx_test_fp_instr(vm_base+0x70000,RSX_TEST_FP_OPC(0x01)|RSX_TEST_FP_MASK_XYZW|RSX_TEST_FP_INSRC_TC0|RSX_TEST_FP_END,RSX_TEST_FP_SRC_INPUT|RSX_TEST_FP_SWZ_IDENT);m(0x8E4,0x70000|2);m(0x1D60,64);m(M_TEX_UNIT+0x0C,0);draw_triangle();const int base=stub.n_pipeline_create;T(!strstr(a2c_ps,"_rsx_a2c_t"),"no alpha to coverage without the bit");
++  m(M_AA_CONTROL,0xFFFF0011);draw_triangle();T(stub.n_pipeline_create==base+1&&strstr(a2c_ps,"_rsx_a2c_t")&&stub.n_draw==2,"alpha to coverage makes its own pipeline with the coverage threshold");
++  m(M_AA_CONTROL,0xFFFF0001);draw_triangle();T(stub.n_pipeline_create==base+1&&stub.n_draw==3,"clearing the bit returns to the first pipeline");feedback_backend.pipeline_create=stub_pipeline_create;down();}
++ /* A cube map whose six faces are colour surfaces (0064): GT6 renders a 32x32 FP16 cube
++  * face by face into targets 0x4000 apart and samples it in the drive. The six faces become
++  * one cube copy (C); with a face missing, or without the backend call, the cube is a guest
++  * upload, never a 2D surface in a cube slot (S). */
++ {up();feedback_backend.color_snapshot_cube=snap_cube;m(M_SURFACE_CLIP_H,32u<<16);m(M_SURFACE_CLIP_V,32u<<16);m(M_COLOR_A_PITCH,128);m(M_TEX_UNIT+0x00,0xA0000);u32 h[6];
++  for(u32 f=0;f<6;f++){m(M_COLOR_A_OFFSET,0x40000+f*0x1000);draw_triangle();u32 tr[4];eng_current_target_set(tr);h[f]=g.surfaces[tr[0]].handle;}
++  m(M_COLOR_A_OFFSET,0x90000);m(M_SURFACE_CLIP_H,256u<<16);m(M_SURFACE_CLIP_V,256u<<16);m(M_COLOR_A_PITCH,1024);
++  m(M_TEX_UNIT+0x00,0x40000);m(M_TEX_UNIT+4,1|4|(2<<4)|(0xA5<<8)|(1<<16));m(M_TEX_UNIT+0x18,(32<<16)|32);m(0x1840,128);cube_copies=0;draw_triangle();
++  T(cube_copies==1&&!memcmp(cube_faces,h,sizeof h)&&cube_w==32&&cube_fw==32&&s_bind_src[0]=='C'&&g.reads_cube==1,"a cube of six colour surfaces binds one cube copy of the faces in order");
++  m(M_TEX_UNIT+0x00,0x40000+0x1000);draw_triangle();T(cube_copies==1&&s_bind_src[0]=='G',"a cube with a face missing is a guest upload, not a 2D surface");
++  feedback_backend.color_snapshot_cube=NULL;m(M_TEX_UNIT+0x00,0x40000);draw_triangle();T(cube_copies==1&&s_bind_src[0]=='G',"without the backend call the cube is a guest upload");down();}
+  free(vm_base);printf("engine feedback checks=%u failures=%u\n",checks,failures);return failures?1:0;}
+diff --git a/libs/video/tests/test_fp_decompiler.c b/libs/video/tests/test_fp_decompiler.c
+--- a/libs/video/tests/test_fp_decompiler.c
++++ b/libs/video/tests/test_fp_decompiler.c
+@@ -298,6 +298,15 @@
+         check("mrt_alpha_type", hlsl, "PSOutput _rsx_out = _out;");
+         check("mrt_alpha_cmp",  hlsl, "if (!(_rsx_out.t0.a > _rsx_alpha_ref)) discard;");
+ 
++        /* Alpha to coverage (0064): after the alpha test, target 0's alpha
++         * against a 2x2 ordered threshold over the pixel position. */
++        check_true("mrt_a2c_patched", rsx_fp_apply_alpha_to_coverage(hlsl, sizeof(hlsl)) == 1);
++        check("mrt_a2c_type", hlsl, "PSOutput _rsx_a2c_out = _rsx_out;");
++        check("mrt_a2c_pos",  hlsl, "const uint2 _rsx_a2c_p = uint2(input.position.xy);");
++        check("mrt_a2c_cmp",  hlsl, "if (!(_rsx_a2c_out.t0.a > _rsx_a2c_t)) discard;");
++        check("mrt_a2c_ret",  hlsl, "    return _rsx_a2c_out;\n}\n");
++        check_true("a2c_no_position", rsx_fp_apply_alpha_to_coverage((char[]){"float4 main() : SV_TARGET {\n    return x;\n}\n"}, 64) == -1);
++
+         /* The same program under 16-bit exports: r2 is a plain temp there, so
+          * the colour is h0 alone and nothing about the output changes. */
+         rsx_fp_decompile(prog, sizeof(prog), CTRL_16BIT, hlsl, sizeof(hlsl));
+diff --git a/libs/video/tests/test_shadow_metadata.c b/libs/video/tests/test_shadow_metadata.c
+--- a/libs/video/tests/test_shadow_metadata.c
++++ b/libs/video/tests/test_shadow_metadata.c
+@@ -1,4 +1,5 @@
+-/* Synthetic shadow activation/unsupported-translation contracts. */
++/* Synthetic shadow activation/unsupported-translation contracts; every fetch
++ * opcode on a comparison unit compares (0064). */
+ #include "rsx_fp_decompiler.h"
+ #include "rsx_test_programs.h"
+ #include <stdio.h>
+@@ -13,7 +14,7 @@
+  const u32 bad[6][6]={{0xB1,2,0,1,0x01010000,3},{0xB3,2,0,1,0x01010000,3},{0xB0,2,1,1,0x01010000,3},{0xB0,1,0,1,0x01010000,3},{0xB0,2,0,2,0x01010000,3},{0xB0,2,0,1,0x01010000,8}};
+  for(int i=0;i<6;i++){rsx_fp_shadow_desc_from_texture(d,bad[i][0],bad[i][1],bad[i][2],bad[i][3],bad[i][4],bad[i][5]<<28,0x80000000);CHECK(d[0].enabled==2,"unsupported metadata flagged");CHECK(rsx_fp_decompile_buffered_shadow_ex(uc,16,64,0,d,now,sizeof now,&nc)<0,"unsupported active translation rejected");}
+  const u32 ops[5]={0x19,0x2F,0x31,0x33,0x34};rsx_fp_shadow_desc_from_texture(d,0xB0,2,0,1,0x01010000,3u<<28,0x80000000);
+- for(int i=0;i<5;i++){rsx_test_fp_instr(uc,RSX_TEST_FP_OPC(ops[i])|RSX_TEST_FP_MASK_XYZW|RSX_TEST_FP_INSRC_TC0|RSX_TEST_FP_END,RSX_TEST_FP_SRC_INPUT|RSX_TEST_FP_SWZ_IDENT);CHECK(rsx_fp_texture_units(uc,16)==1,"unsupported texture fetch still participates in activation");CHECK(rsx_fp_decompile_buffered_shadow_ex(uc,16,64,0,d,now,sizeof now,&nc)<0,"unsupported fetch rejected");}
++ for(int i=0;i<5;i++){rsx_test_fp_instr(uc,RSX_TEST_FP_OPC(ops[i])|RSX_TEST_FP_MASK_XYZW|RSX_TEST_FP_INSRC_TC0|RSX_TEST_FP_END,RSX_TEST_FP_SRC_INPUT|RSX_TEST_FP_SWZ_IDENT);CHECK(rsx_fp_texture_units(uc,16)==1,"unsupported texture fetch still participates in activation");CHECK(rsx_fp_decompile_buffered_shadow_ex(uc,16,64,0,d,now,sizeof now,&nc)>0&&strstr(now,"(float4)(_rsx_shadow0("),"TXD, TXL, TXB, TEXBEM and TXPBEM on a comparison unit go through its compare helper (0064)");}
+  for(u32 u=0;u<16;u++){rsx_test_fp_instr(uc+u*16,RSX_TEST_FP_OPC(0x17)|RSX_TEST_FP_TEXU(u)|RSX_TEST_FP_MASK_XYZW|RSX_TEST_FP_INSRC_TC0|(u==15?RSX_TEST_FP_END:0),RSX_TEST_FP_SRC_INPUT|RSX_TEST_FP_SWZ_IDENT);rsx_fp_shadow_desc_from_texture(&d[u],0xB0,2,0,1,0x02020000,3u<<28,0x80000000);}
+  CHECK(rsx_fp_texture_units(uc,256)==65535,"all sixteen unit mask");CHECK(rsx_fp_decompile_buffered_shadow_ex(uc,256,64,0,d,now,sizeof now,&nc)>0&&strstr(now,"_rsx_shadow_cmp15"),"bounded output supports sixteen comparison helpers");
+  printf("shadow metadata: %d checks, %d failures\n",checks,failures);return failures?1:0;}
+diff --git a/tools/test_color_feedback_engine.py b/tools/test_color_feedback_engine.py
+--- a/tools/test_color_feedback_engine.py
++++ b/tools/test_color_feedback_engine.py
+@@ -1,8 +1,9 @@
+ #!/usr/bin/env python3
+ """The draw engine's colour-feedback and target-set checks
+ (libs/video/tests/test_color_feedback_engine.c, which compiles rsx_draw_engine.c in through
+-test_rsx_draw_engine.c): own-target copies, top-left rectangle reads (0045, 0057) and
+-depth-only passes (0058)."""
++test_rsx_draw_engine.c): own-target copies, top-left rectangle reads (0045, 0057),
++depth-only passes (0058), display-buffer guest writes (0059, 0063), reads of part of another
++surface (0063) and their recency guard and counts (0064)."""
+ import os
+ from pathlib import Path
+ import subprocess
+diff --git a/libs/video/tests/test_metal_color_snapshot_region.m b/libs/video/tests/test_metal_color_snapshot_region.m
+new file mode 100644
+--- /dev/null
++++ b/libs/video/tests/test_metal_color_snapshot_region.m
+@@ -0,0 +1,94 @@
++/* color_snapshot_region and color_snapshot_cube on the Metal backend (D87,
++ * 0064). Region: the copy of a
++ * rectangle inside a colour target holds the target's pixels from the
++ * rectangle's origin, not from its top-left; a rectangle past the target's
++ * edge is refused when it is recorded (so the engine can still upload guest
++ * memory), never dropped later with its copy left blank. No window or
++ * original game data. (tools/test_metal_color_snapshot_region.py builds and
++ * runs it.) */
++#include "../rsx_metal_backend.m"
++#include <stdio.h>
++
++float cellAvconfExt_display_gamma(void) { return 1.0f; }
++void rsx_draw_engine_frame_counts(u32* draws, u32* clears) { *draws = 0; *clears = 0; }
++
++static int failures, checks;
++#define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } } while (0)
++#define W 64u
++#define H 32u
++
++int main(void)
++{
++    @autoreleasepool {
++        s_dev = MTLCreateSystemDefaultDevice(); CHECK(s_dev != nil, "Metal device"); if (!s_dev) return 1;
++        s_queue = [s_dev newCommandQueue]; s_headless = 1;
++        CHECK(eng_init(NULL, W, H) == 0, "backend helpers");
++        CHECK(s_engine_backend.color_snapshot_region == eng_color_snapshot_region,
++              "backend advertises color_snapshot_region");
++        static u8 seed[W * H * 4];
++        for (u32 y = 0; y < H; y++)
++            for (u32 x = 0; x < W; x++) {
++                u8* p = seed + (y * W + x) * 4u;
++                p[0] = (u8)x; p[1] = (u8)y; p[2] = (u8)(x ^ y); p[3] = 0xFF;
++            }
++        const u32 t = eng_color_target_create(NULL, RSX_BE_FMT_R8G8B8A8, W, H, seed, W * 4u);
++        CHECK(t != 0, "colour target");
++        const u32 copy = eng_color_snapshot_region(NULL, t, 8, 4, 16, 8, W, H);
++        CHECK(copy != 0, "a rectangle inside the target is copied");
++        s_engine_backend.submit_and_wait(NULL, 0);
++        CHECK(s_eng_dropped == 0, "the copy is encoded, not dropped");
++        static u8 back[16 * 8 * 4];
++        eng_readback(NULL, copy, 0, 0, 16, 8, back, 16u * 4u);
++        int same = 1;
++        for (u32 y = 0; y < 8; y++)
++            for (u32 x = 0; x < 16; x++)
++                for (u32 c = 0; c < 4; c++)
++                    same &= back[(y * 16u + x) * 4u + c] == seed[((y + 4) * W + (x + 8)) * 4u + c];
++        CHECK(same, "the copy holds the target's pixels from the rectangle's origin");
++        const u32 recs = s_eng_rec_count;
++        CHECK(eng_color_snapshot_region(NULL, t, W - 8, 0, 16, 8, W, H) == 0 &&
++              s_eng_rec_count == recs, "a rectangle past the target's edge is refused when recorded");
++        CHECK(eng_color_snapshot_region(NULL, t, 0, 0, 0, 8, W, H) == 0, "an empty rectangle is refused");
++        s_eng_dropped = 0;
++
++        /* color_snapshot_cube (0064): six 8x8 faces, each its own colour,
++         * become the six slices of one cube, in order. */
++        u32 faces[6];
++        static u8 face_seed[8 * 8 * 4];
++        for (u32 f = 0; f < 6; f++) {
++            for (u32 i = 0; i < 8 * 8; i++) {
++                face_seed[i * 4 + 0] = (u8)(10 + f); face_seed[i * 4 + 1] = (u8)(20 * f);
++                face_seed[i * 4 + 2] = (u8)i;        face_seed[i * 4 + 3] = 0xFF;
++            }
++            faces[f] = eng_color_target_create(NULL, RSX_BE_FMT_R8G8B8A8, 8, 8, face_seed, 8u * 4u);
++        }
++        const u32 cube = eng_color_snapshot_cube(NULL, faces, 8, 8, 8, 8);
++        CHECK(cube != 0 && [eng_obj(cube) textureType] == MTLTextureTypeCube, "six faces make a cube");
++        s_engine_backend.submit_and_wait(NULL, 0);
++        CHECK(s_eng_dropped == 0, "the face copies are encoded, not dropped");
++        id<MTLBuffer> buf = [s_dev newBufferWithLength:8 * 8 * 4 * 6 options:MTLResourceStorageModeShared];
++        id<MTLCommandBuffer> cb = [s_queue commandBuffer];
++        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
++        for (u32 f = 0; f < 6; f++)
++            [bl copyFromTexture:eng_obj(cube) sourceSlice:f sourceLevel:0
++                   sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(8, 8, 1)
++                       toBuffer:buf destinationOffset:f * 256u destinationBytesPerRow:32
++                destinationBytesPerImage:256];
++        [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
++        const u8* px = (const u8*)[buf contents];
++        int ordered = 1;
++        for (u32 f = 0; f < 6; f++)
++            for (u32 i = 0; i < 64; i++)
++                ordered &= px[f * 256u + i * 4 + 0] == 10 + f && px[f * 256u + i * 4 + 1] == (u8)(20 * f) &&
++                           px[f * 256u + i * 4 + 2] == (u8)i;
++        CHECK(ordered, "each slice holds its face, in order");
++        const u32 v = eng_surface_view(NULL, cube, 0xAAE4u, 0xA5u);
++        CHECK(v && [eng_obj(v) textureType] == MTLTextureTypeCube, "a view of the cube is a cube");
++        u32 mixed[6]; memcpy(mixed, faces, sizeof mixed);
++        mixed[3] = t;
++        CHECK(eng_color_snapshot_cube(NULL, mixed, 8, 8, 8, 8) == 0, "faces of another size are refused");
++        s_eng_dropped = 0;
++    }
++    printf("metal color_snapshot_region checks=%d failures=%d\n", checks, failures);
++    return failures ? 1 : 0;
++}
+diff --git a/tools/test_metal_color_snapshot_region.py b/tools/test_metal_color_snapshot_region.py
+new file mode 100644
+--- /dev/null
++++ b/tools/test_metal_color_snapshot_region.py
+@@ -0,0 +1,21 @@
++#!/usr/bin/env python3
++"""Check the Metal backend's color_snapshot_region (D87, 0064): the copy of a rectangle inside a colour
++target starts at its origin, and one past the edge is refused when recorded."""
++import pathlib
++import platform
++import subprocess
++import tempfile
++ROOT = pathlib.Path(__file__).resolve().parents[1]
++if platform.system() != "Darwin":
++    print("SKIP: Metal requires macOS")
++    raise SystemExit(0)
++with tempfile.TemporaryDirectory(prefix="metal-color-snapshot-region-") as tmp:
++    binary = pathlib.Path(tmp) / "test"
++    subprocess.run(["clang", "-fobjc-arc", "-Iinclude", "-Ilibs/video",
++                    "libs/video/tests/test_metal_color_snapshot_region.m",
++                    "libs/video/rsx_texture_layout.c", "libs/video/rsx_shader_msl.cpp",
++                    "-lc++", "-Wl,-dead_strip",
++                    "-framework", "Metal", "-framework", "Cocoa",
++                    "-framework", "QuartzCore", "-o", str(binary)],
++                   cwd=ROOT, check=True, timeout=120)
++    subprocess.run([str(binary)], check=True, timeout=30)

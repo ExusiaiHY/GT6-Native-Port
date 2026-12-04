@@ -1,0 +1,246 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] rsx engine: the pass dump says where each texture came from,
+ logs dropped draws and can write one pass draw by draw
+
+Upstream: not yet submitted; written to be upstreamed (generic)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0054)
+
+What: diagnostics only, for RSX_ENGINE_PASS_DUMP. (1) Each texture in
+draws.txt (RSX_ENGINE_PASS_DUMP_DRAWS=1) ends with one letter for where its
+binding came from: a depth snapshot, a zeta's bytes converted on the GPU,
+a zeta or colour surface stored to guest memory, a copy of the current
+target (whole or its top-left rectangle), a colour surface sampled
+directly, or guest memory. Before, only the first draw of a pass said
+whether a texture named a surface, and not which path bound it. (2) Each
+line starts with the draw's scissor, viewport, surface clip and raw
+SET_WINDOW_OFFSET, a clear's note gives its colour and mask, and a draw the engine drops because a
+texture cannot be bound (rejected colour feedback) gets its own DROPPED
+line; such draws used to leave no trace in the dump at all. (3)
+RSX_ENGINE_PASS_DUMP_STEPS=<pass> writes that pass's first target before
+each of its draws (step<pass>_<draw>.ppm), so the draw that changes a
+region of the frame can be found. (4) A guest-memory texture's entry also
+gives how many of its bytes are non-zero ("nz <n>/<bytes>"), so a texture
+nothing has written yet shows as such.
+Reference: none needed (logging only).
+Tests: none (diagnostic output only; the engine's behaviour is unchanged
+with the variables unset, covered by the existing engine tests).
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 3a77e719..dd4de6da 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -2501,12 +2501,21 @@ static int eng_color_feedback_subrect(const eng_surface* s, const rsx_dsp_textur
+     return eng_color_feedback_compatible(&full, &whole, sf);
+ }
+ 
++static void pd_drop(const char* why);
++
+ static u32 eng_color_feedback_failure(u32 unit, const eng_surface* s,
+                                        const rsx_dsp_texture* t)
+ {
+     static u32 logs;
+     rsx_dsp_surface sf;
+     rsx_dsp_get_surface(&g.rsx, &sf);
++    {
++        char why[256];
++        snprintf(why, sizeof why, "colour feedback, unit %u: target %ux%u fmt%u pitch%u, "
++                 "texture 0x%08X %ux%u fmt%02X pitch%u", unit, s->w, s->h, (u32)s->fmt, s->pitch,
++                 t->offset, t->width, t->height, t->format, t->pitch);
++        pd_drop(why);
++    }
+     if (PS3_LOG_FIRST(logs, 8))
+         fprintf(stderr, "[rsx engine] rejected colour feedback unit %u: "
+                 "target %ux%u fmt%u pitch%u, texture %ux%u fmt%02X pitch%u "
+@@ -2516,6 +2525,14 @@ static u32 eng_color_feedback_failure(u32 unit, const eng_surface* s,
+     return ENG_INVALID;
+ }
+ 
++/* Where sink_bind_textures took each unit's texture from, for the pass dump's
++ * draws.txt: z a depth snapshot of a zeta read as depth, c a zeta's bytes
++ * converted on the GPU (eng_zdepth_as_color), g a zeta stored to guest memory
++ * and uploaded, r a copy of the current target's top-left rectangle, f a copy
++ * of the whole current target, R a colour surface stored to guest memory and
++ * reinterpreted, S a colour surface sampled directly, Z a depth snapshot found
++ * by address alone, G guest memory. */
++static char s_bind_src[RSX_BE_MAX_TEXTURES];
+ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+                               u32 current_zslot, u32 tex_used,
+                               u32 textures[RSX_BE_MAX_TEXTURES],
+@@ -2577,18 +2594,20 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+              * anything else goes through guest memory. */
+             if (base_fmt == RSX_TEX_FMT_DEPTH24_D8 && current_zslot != (u32)zsrc) {
+                 const u32 snap = eng_zdepth_snapshot((u32)zsrc, t.width, t.height);
+-                if (snap) { textures[u] = snap; continue; }
++                if (snap) { textures[u] = snap; s_bind_src[u] = 'z'; continue; }
+             }
+             const u32 conv = eng_zdepth_as_color((u32)zsrc, &t);
+-            if (conv) { textures[u] = conv; continue; }
++            if (conv) { textures[u] = conv; s_bind_src[u] = 'c'; continue; }
+             if (eng_zdepth_to_guest((u32)zsrc)) {
+                 textures[u] = eng_texture_slot(t.location, t.offset, t.format,
+                                                t.width, t.height, t.mipmaps, t.pitch,
+                                                (int)t.cubemap, t.remap & 0xFFFFu,
+                                        (t.dimension == 3 && !t.cubemap) ? t.depth : 1u);
++                s_bind_src[u] = 'g';
+                 continue;
+             }
+         }
++        s_bind_src[u] = '?';
+         if (own && zsrc < 0 && g.be->color_snapshot) {
+             eng_surface* s = &g.surfaces[surface_at];
+             rsx_dsp_surface sf;
+@@ -2610,6 +2629,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+                     ? g.be->surface_view(g.be->user, copy, t.remap & 0xffffu, t.format)
+                     : ((t.remap & 0xffffu) == 0xaae4u ? copy : 0);
+                 if (!textures[u]) return eng_color_feedback_failure(u, s, &t);
++                s_bind_src[u] = 'r';
+                 continue;
+             }
+             if (!feedback[k]) {
+@@ -2627,6 +2647,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+             } else {
+                 return eng_color_feedback_failure(u, s, &t);
+             }
++            s_bind_src[u] = 'f';
+             continue;
+         }
+         if (sampled >= 0 && zsrc < 0 &&
+@@ -2637,6 +2658,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+                                            t.width, t.height, t.mipmaps, t.pitch,
+                                            (int)t.cubemap, t.remap & 0xFFFFu,
+                                        (t.dimension == 3 && !t.cubemap) ? t.depth : 1u);
++            s_bind_src[u] = 'R';
+             continue;
+         }
+         if (sampled >= 0) {
+@@ -2645,6 +2667,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+                                      t.remap & 0xFFFFu, t.format)
+                 : 0;
+             textures[u] = view ? view : g.surfaces[sampled].handle;
++            s_bind_src[u] = 'S';
+             continue;
+         }
+         if (base_fmt == RSX_TEX_FMT_DEPTH24_D8) {
+@@ -2656,12 +2679,13 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+                     if (snap) textures[u] = snap;
+                     break;
+                 }
+-            if (textures[u]) continue;
++            if (textures[u]) { s_bind_src[u] = 'Z'; continue; }
+         }
+         textures[u] = eng_texture_slot(t.location, t.offset, t.format,
+                                        t.width, t.height, t.mipmaps, t.pitch,
+                                        (int)t.cubemap, t.remap & 0xFFFFu,
+                                        (t.dimension == 3 && !t.cubemap) ? t.depth : 1u);
++        s_bind_src[u] = 'G';
+     }
+     return mask;
+ }
+@@ -2704,8 +2728,11 @@ static u32 sink_bind_vertex_textures(
+  * for guest memory. Each presented surface goes to <dir>/presentNNN.ppm,
+  * named after the pass count, and the capture runs on across presents until
+  * RSX_ENGINE_PASS_DUMP_MAX passes (default 64). RSX_ENGINE_PASS_DUMP_DRAWS=1
+- * also writes one line per draw to <dir>/draws.txt: its pipeline, colour
+- * mask, blend, depth state and the textures it samples.
++ * also writes one line per draw to <dir>/draws.txt: its scissor, pipeline,
++ * colour mask, blend, depth state and the textures it samples, each with
++ * where its binding came from (s_bind_src), plus a line for each draw the
++ * engine drops; RSX_ENGINE_PASS_DUMP_STEPS=<pass> writes one pass draw by
++ * draw (pd_note).
+  *
+  * The question it answers is which pass of a multi-pass frame first comes out
+  * wrong. */
+@@ -2909,6 +2936,8 @@ static int eng_poly_offset_on(void)
+     return on;
+ }
+ 
++static void eng_scissor_rect(const rsx_dsp_surface* sf, u32 w, u32 h, u32 out[4]);
++
+ /* A draw (or, with rs NULL, a clear) into this target set: close the pass
+  * when the set changed, and describe the first draw of a new one. */
+ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
+@@ -2932,11 +2961,40 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
+         const u32 v = rsx_dsp_reg(&g.rsx, M_SCISSOR_VERTICAL);
+         const size_t n = strlen(s_pd.first);
+         snprintf(s_pd.first + n, sizeof s_pd.first - n,
+-                 " [clear after %u draws, scissor %u,%u %ux%u]",
+-                 s_pd.draws, h & 0xFFFFu, v & 0xFFFFu, h >> 16, v >> 16);
++                 " [clear after %u draws, scissor %u,%u %ux%u, colour %08X mask %08X]",
++                 s_pd.draws, h & 0xFFFFu, v & 0xFFFFu, h >> 16, v >> 16,
++                 rsx_dsp_reg(&g.rsx, 0x1D90), rsx_dsp_reg(&g.rsx, 0x1D94));
+         return;
+     }
++    /* RSX_ENGINE_PASS_DUMP_STEPS=<pass>: that pass's first target before each of
++     * its draws, as <dir>/step<pass>_<draw>.ppm, so the draw that changes a
++     * region is the one whose next step differs there. */
++    {
++        static int steps = -2;
++        if (steps == -2) {
++            const char* e = getenv("RSX_ENGINE_PASS_DUMP_STEPS");
++            steps = (e && *e) ? atoi(e) : -1;
++        }
++        if (steps >= 0 && (int)s_pd.pass == steps && n_targets) {
++            char path[1024];
++            snprintf(path, sizeof path, "%s/step%03u_%03u.ppm", s_pd.dir, s_pd.pass, s_pd.draws);
++            pd_write_surface(targets[0], path);
++        }
++    }
+     if (s_pd.draws_log) {
++        u32 sc[4];
++        rsx_dsp_surface dsf;
++        rsx_dsp_get_surface(&g.rsx, &dsf);
++        eng_scissor_rect(&dsf, g.surfaces[targets[0]].w, g.surfaces[targets[0]].h, sc);
++        fprintf(s_pd.draws_log, "scissor %u,%u %ux%u ", sc[0], sc[1], sc[2], sc[3]);
++        /* The viewport, the surface clip and the raw SET_WINDOW_OFFSET (0x02B8),
++         * which together place a draw in its target. */
++        rsx_dsp_viewport dvp;
++        rsx_dsp_get_viewport(&g.rsx, &dvp);
++        fprintf(s_pd.draws_log, "vp %u,%u %ux%u scale %g,%g translate %g,%g clip %u,%u %ux%u "
++                "winoff %08X ", dvp.x, dvp.y, dvp.w, dvp.h, dvp.scale[0], dvp.scale[1],
++                dvp.translate[0], dvp.translate[1], dsf.clip_x, dsf.clip_y, dsf.clip_w,
++                dsf.clip_h, rsx_dsp_reg(&g.rsx, 0x02B8));
+         fprintf(s_pd.draws_log, "pass %03u draw %u: pipe %u cmask %08X blend %u %X/%X"
+                 " dt %u dw %u at %u st %u %X/%X/%X wm %02X |", s_pd.pass, s_pd.draws,
+                 pipeline, rs->color_mask, rs->blend_enable, rs->sf_rgb, rs->df_rgb,
+@@ -2954,8 +3012,24 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
+             if (!(tex_mask & (1u << u))) continue;
+             rsx_dsp_texture t;
+             rsx_dsp_get_texture(&g.rsx, u, &t);
+-            fprintf(s_pd.draws_log, " t%u %u:0x%08X f%02X %ux%u p%u r%04X", u, t.location,
+-                    t.offset, t.format & 0xFFu, t.width, t.height, t.pitch, t.remap & 0xFFFFu);
++            fprintf(s_pd.draws_log, " t%u %u:0x%08X f%02X %ux%u p%u r%04X %c", u, t.location,
++                    t.offset, t.format & 0xFFu, t.width, t.height, t.pitch, t.remap & 0xFFFFu, s_bind_src[u]);
++            /* A guest upload: how many of its bytes in memory are non-zero (an
++             * all-zero texture is one nothing has written yet). */
++            if (s_bind_src[u] == 'G') {
++                const u32 base = t.format & RSX_TEX_FMT_BASE_MASK & ~(u32)RSX_TEX_FMT_UNNORM;
++                const u32 bw = (t.width + 3u) / 4u, bh = (t.height + 3u) / 4u;
++                u64 bytes = base == RSX_TEX_FMT_DXT1 ? (u64)bw * bh * 8u
++                          : (base == RSX_TEX_FMT_DXT23 || base == RSX_TEX_FMT_DXT45) ? (u64)bw * bh * 16u
++                          : (u64)(t.pitch ? t.pitch : t.width * 4u) * t.height;
++                if (bytes > (16u << 20)) bytes = 16u << 20;
++                const u8* mem = eng_guest_ptr(NULL, t.location, t.offset, (u32)bytes);
++                u64 nz = 0;
++                for (u64 i = 0; mem && i < bytes; i++) nz += mem[i] != 0;
++                if (mem) fprintf(s_pd.draws_log, " nz %llu/%llu", (unsigned long long)nz,
++                                 (unsigned long long)bytes);
++                else fprintf(s_pd.draws_log, " unmapped");
++            }
+         }
+         fprintf(s_pd.draws_log, "\n");
+     }
+@@ -3001,6 +3075,14 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
+     }
+ }
+ 
++/* A draw the engine drops (a texture it cannot bind): one line in draws.txt,
++ * after the last draw it noted, which may be of the pass before. */
++static void pd_drop(const char* why)
++{
++    if (!pd_capturing() || !s_pd.draws_log) return;
++    fprintf(s_pd.draws_log, "pass %03u after draw %u: DROPPED %s\n", s_pd.pass, s_pd.draws, why);
++}
++
+ /* Called on every present: arm on the first frame heavy enough when no delay
+  * was asked for, and while capturing, close the pass in progress and write
+  * the presented surface. */

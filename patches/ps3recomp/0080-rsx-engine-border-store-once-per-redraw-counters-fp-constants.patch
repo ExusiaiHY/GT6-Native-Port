@@ -1,0 +1,227 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] rsx engine: a border read stores a surface's rows once per
+ redraw; honest counters; swizzled reads at a surface; fragment constants in
+ the pass dump
+
+Upstream: not yet submitted; written to be upstreamed (generic, no title names
+in the code paths)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0079)
+
+What (second re-review of 0078, R-1, R-3, R-4):
+- 0078's border store wrote the rows under the texture but left the surface
+  marked as unstored, so every later bind within the recency window stored
+  them again, with a GPU wait each time (about 24 stores a frame, 4 MB each,
+  on one title's name page). The surface now remembers the colour serial at
+  its last border store and the byte range stored; a bind whose rows lie in
+  that range with no redraw since stores nothing ('clean').
+- The store is done from the very surface whose recency was checked
+  (eng_guest_read_slot), and reports the bytes it wrote: a surface with no
+  transfer layout (R32F, FP32) is not stored and the bind reads guest memory
+  ('refused', source G), where 0078 counted it as stored.
+- A swizzled border texture at a surface's address is stored again, as 0077
+  did: engine surfaces are linear, and on RSX the swizzled read reinterprets
+  those linear bytes.
+- Counters: border, stored, bytes, clean (already stored since the last
+  redraw), refused (surface stale, already stored whole, or no transfer
+  layout), plain (no surface at or round the address).
+- RSX_ENGINE_PASS_DUMP_VERTS also prints the fragment program's constants as
+  the draw binds them.
+
+Test: tools/test_color_feedback_engine.py (123 checks): two binds with no
+redraw store once; a redraw stores again; a swizzled border texture at a fresh
+surface's address is stored and read (B); a border texture over an R32F
+surface is not stored and reads guest memory (G).
+---
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index d0985920..9c0b0e4e 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -120,6 +120,8 @@ typedef struct {
+     u32 last_use;           /* g.frames when last bound, sampled or presented */
+     u64 guest_tag;          /* sampled guest words when last in step (D85)   */
+     int guest_tagged;       /* guest_tag holds a sample                      */
++    u64 b_serial;           /* color_serial when a border read last stored   */
++    u32 b_lo, b_hi;         /* the byte range (from offset) stored then      */
+     u32 put_seen;           /* its display buffer's SPU PUT count then       */
+ } eng_surface;
+ 
+@@ -222,7 +224,7 @@ static struct {
+      * already holds what it drew (in_step), or the copy failed. */
+     u64 reads_s, reads_i, reads_i_stale, reads_i_in_step, reads_i_failed;
+     u64 reads_cube;         /* cube maps made of six colour surfaces (C)  */
+-    u64 reads_b, reads_b_stored, reads_b_guest, reads_b_bytes; /* border textures (B/G, D115) */
++    u64 reads_b, reads_b_stored, reads_b_bytes, reads_b_clean, reads_b_refused, reads_b_plain; /* border textures (B/G, D115, D116) */
+     u64 reads_db, reads_db_taken; /* S/s/i reads of a display buffer; with guest writes taken */
+     u64 stores_db, stores_db_taken; /* stores of a display buffer to guest memory; ditto */
+     u64 surfaces_shared;    /* surfaces made beside another format's (D94) */
+@@ -1060,6 +1062,8 @@ static void eng_row_convert(u8* dst, const u8* src, u32 w, int rgba, int to_gues
+     }
+ }
+ 
++static u32 eng_guest_read_slot(u32 slot, u32 location, u32 offset, u32 pitch, u32 w, u32 h);
++
+ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
+ {
+     if (!g.ready || !g.be->readback || !pitch || !w || !h) return;
+@@ -1071,6 +1075,26 @@ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32
+                     location, offset, w, h);
+         return;
+     }
++    eng_guest_read_slot(slot, location, offset, pitch, w, h);
++}
++
++/* Store w 32-bit pixels a row, h rows of guest memory at `offset` (pitch
++ * `pitch`) from surface `slot`, which must hold that address at that pitch.
++ * Returns the bytes stored: 0 when the surface's format has no transfer layout
++ * (only RGBA8 and FP16 have one), the address is outside it or the readback
++ * cannot run. */
++static u32 eng_guest_read_slot(u32 slot, u32 location, u32 offset, u32 pitch, u32 w, u32 h)
++{
++    if (!g.ready || !g.be->readback || !pitch || !w || !h || slot == ENG_INVALID) return 0;
++    {
++        const eng_surface* c = &g.surfaces[slot];
++        if (!c->handle || c->location != location || offset < c->offset || c->pitch != pitch ||
++            !eng_transfer_bpp(c->fmt)) return 0;
++        const u32 d = offset - c->offset;
++        if (d / pitch >= c->h || d % pitch >= c->w * eng_transfer_bpp(c->fmt)) return 0;
++    }
++    const u32 xb = (offset - g.surfaces[slot].offset) % pitch;
++    const u32 y = (offset - g.surfaces[slot].offset) / pitch;
+     /* A display buffer's surface first takes what an SPU wrote into its memory (D98): the
+      * store below writes the surface over guest memory, so without the take it would put the
+      * surface's older pixels over the SPU's picture. */
+@@ -1086,7 +1110,7 @@ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32
+     const u32 x = xb / bpp, skip = xb % bpp;
+     const u32 n = (skip + bytes + bpp - 1u) / bpp;
+     u8* rows = eng_coherence_buffer(n * bpp * h);
+-    if (!rows) return;
++    if (!rows) return 0;
+     g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
+     g.be->readback(g.be->user, s->handle, x, y, n, h, rows, n * bpp);
+     if (eng_coherence_log())
+@@ -1094,9 +1118,10 @@ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32
+                         " %u non-zero pixels\n", location, offset, w, h, s->offset, bpp, x, y,
+                 eng_nonzero_pixels(rows, n * h, bpp));
+     const int rgba = rsx_texture_argb_is_rgba();
++    u32 stored = 0;
+     for (u32 r = 0; r < h; r++) {
+         u8* dst = (u8*)eng_guest_ptr(NULL, location, offset + r * pitch, bytes);
+-        if (!dst) return;
++        if (!dst) break;
+         u8* src = rows + (size_t)r * n * bpp;
+         if (bpp == 8u) {
+             /* R,G,B,A halves, each stored big-endian: the layout
+@@ -1108,8 +1133,10 @@ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32
+             eng_row_convert(src, src, n, 0, 1);   /* in place: one pixel per load/store */
+         }
+         memcpy(dst, src + skip, bytes);
++        stored += bytes;
+     }
+     eng_retag(slot);
++    return stored;
+ }
+ 
+ /* Push guest bytes [offset, +pitch * h), w pixels a row, into surface `slot`
+@@ -3186,21 +3213,36 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+             int src = sampled;
+             if (src < 0 && !own) { u32 rx = 0, ry = 0; src = eng_surface_containing(&t, &rx, &ry); }
+             g.reads_b++;
++            if (src < 0) g.reads_b_plain++;
+             if (src >= 0) {
+                 eng_surface* bs = &g.surfaces[src];
+                 const u32 pitch = bs->pitch;
+                 const u32 span = eng_texture_span(layout_fmt, t.width, t.height, t.mipmaps, t.pitch,
+                                                   (int)t.cubemap);
++                const u32 lo = t.offset - bs->offset, hi = lo + span;
+                 if (!bs->color_serial || g.frames - bs->write_frame > ENG_REGION_RECENT_FRAMES ||
+-                    !bs->guest_dirty || !(t.format & 0x20u) || !pitch || !span) {
+-                    g.reads_b_guest++;
++                    !bs->guest_dirty || !pitch || !span) {
++                    g.reads_b_refused++;
+                     src = -1;
++                } else if (bs->b_serial == bs->color_serial && lo >= bs->b_lo && hi <= bs->b_hi) {
++                    /* These rows were stored since the surface was last drawn: guest
++                     * memory already holds them (D116). */
++                    g.reads_b_clean++;
+                 } else {
+                     const u32 rows = (span + pitch - 1u) / pitch;
+-                    rsx_draw_engine_guest_read(t.location, t.offset, pitch, pitch / 4u, rows);
+-                    eng_textures_touch(t.location, t.offset, rows * pitch);
+-                    g.reads_b_stored++;
+-                    g.reads_b_bytes += (u64)rows * pitch;
++                    const u32 bytes = eng_guest_read_slot((u32)src, t.location, t.offset, pitch,
++                                                          pitch / 4u, rows);
++                    if (!bytes) {
++                        g.reads_b_refused++;   /* no transfer layout (R32F, FP32) */
++                        src = -1;
++                    } else {
++                        eng_textures_touch(t.location, t.offset, rows * pitch);
++                        if (bs->b_serial != bs->color_serial) { bs->b_lo = lo; bs->b_hi = hi; }
++                        else { if (lo < bs->b_lo) bs->b_lo = lo; if (hi > bs->b_hi) bs->b_hi = hi; }
++                        bs->b_serial = bs->color_serial;
++                        g.reads_b_stored++;
++                        g.reads_b_bytes += bytes;
++                    }
+                 }
+             }
+             textures[u] = eng_texture_slot(t.location, t.offset, layout_fmt,
+@@ -3748,6 +3790,12 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
+                 fprintf(s_pd.draws_log, " a3-methods");
+                 for (u32 k = 0; k < sizeof km / sizeof km[0]; k++)
+                     if (g.rsx.seen[km[k].m >> 2]) fprintf(s_pd.draws_log, " %s:%u", km[k].n, g.rsx.seen[km[k].m >> 2]); }
++              /* The fragment program's own constants as this draw binds them. */
++              fprintf(s_pd.draws_log, " fpc %u:", g.fp_constants.count);
++              for (u32 c = 0; c < g.fp_constants.count && c < 32u; c++) {
++                  float fv[4]; memcpy(fv, g.fp_constants.values[c], 16u);
++                  fprintf(s_pd.draws_log, " c%u(%g %g %g %g)", c, fv[0], fv[1], fv[2], fv[3]);
++              }
+               for (u32 a = 0; a < 16; a++) {
+                   const u32 fmt = rsx_dsp_reg(&g.rsx, 0x1740 + a * 4u);
+                   if ((fmt >> 4) & 0xFu) {
+@@ -4313,14 +4361,15 @@ static void eng_surface_reads_log(void)
+     fprintf(stderr, "[rsx engine] surface reads after %u frames: s %llu i %llu,"
+                     " i to guest memory: stale %llu in_step %llu failed %llu, cube %llu,"
+                     " display buffer %llu taken %llu, stores %llu taken %llu,"
+-                    " border %llu stored %llu bytes %llu guest %llu\n",
++                    " border %llu stored %llu bytes %llu clean %llu refused %llu plain %llu\n",
+             g.frames, (unsigned long long)g.reads_s, (unsigned long long)g.reads_i,
+             (unsigned long long)g.reads_i_stale, (unsigned long long)g.reads_i_in_step,
+             (unsigned long long)g.reads_i_failed, (unsigned long long)g.reads_cube,
+             (unsigned long long)g.reads_db, (unsigned long long)g.reads_db_taken,
+             (unsigned long long)g.stores_db, (unsigned long long)g.stores_db_taken,
+             (unsigned long long)g.reads_b, (unsigned long long)g.reads_b_stored,
+-            (unsigned long long)g.reads_b_bytes, (unsigned long long)g.reads_b_guest);
++            (unsigned long long)g.reads_b_bytes, (unsigned long long)g.reads_b_clean,
++            (unsigned long long)g.reads_b_refused, (unsigned long long)g.reads_b_plain);
+     fprintf(stderr, "[rsx engine] draws dropped after %u frames: fetch %llu mixed %llu"
+                     " topology %llu empty %llu target %llu pipeline %llu texture %llu,"
+                     " pipelines %u, memory %llu, shared surfaces %llu, stale siblings %llu\n",
+diff --git a/libs/video/tests/test_color_feedback_engine.c b/libs/video/tests/test_color_feedback_engine.c
+index 31be09b7..ddfc52a1 100644
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -176,7 +176,22 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+   rsx_draw_engine_present();draw_triangle();rsx_draw_engine_present();draw_triangle();rsx_draw_engine_present();
+   memset(vm_base+GUEST_LOCAL_EA+0x40000u+5u*1024u,0x5C,64);
+   m(M_TEX_UNIT+0x00,0x40000+4*1024);draw_triangle();
+-  T(s_bind_src[0]=='G'&&g.reads_b_guest>=1&&vm_base[GUEST_LOCAL_EA+0x40000u+5u*1024u+8u]==0x5C,"a stale containing surface is not stored over newer guest bytes (G)");down();}
++  T(s_bind_src[0]=='G'&&g.reads_b_refused>=1&&vm_base[GUEST_LOCAL_EA+0x40000u+5u*1024u+8u]==0x5C,"a stale containing surface is not stored over newer guest bytes (G)");down();}
++ /* D116: a border read stores a surface's rows once per redraw of the surface (two binds with
++  * no draw into it in between store once); a swizzled border texture at a surface's address is
++  * stored too (the surface's bytes, read as the texture's layout, as RSX memory would be); a
++  * surface with no transfer layout (R32F) is not stored and the bind reads guest memory. */
++ {up();draw_triangle();m(M_COLOR_A_OFFSET,0x90000);draw_triangle();
++  m(M_TEX_UNIT+0x00,0x40000+16*1024);m(M_TEX_UNIT+4,1|(2<<4)|(0xA5<<8)|(1<<16));m(M_TEX_UNIT+0x18,(64<<16)|32);m(0x1840,1024);
++  draw_triangle();draw_triangle();
++  T(g.reads_b_stored==1&&g.reads_b_clean==1&&s_bind_src[0]=='B',"two binds with no redraw in between store the rows once");
++  m(M_COLOR_A_OFFSET,0x40000);draw_triangle();m(M_COLOR_A_OFFSET,0x90000);draw_triangle();
++  T(g.reads_b_stored==2,"a redraw of the surface stores again at the next bind");
++  m(M_TEX_UNIT+0x00,0x40000);m(M_TEX_UNIT+4,1|(2<<4)|(0x85<<8)|(1<<16));m(M_TEX_UNIT+0x18,(16<<16)|16);m(0x1840,0);draw_triangle();
++  T(s_bind_src[0]=='B'&&g.reads_b_stored==3&&tex_layout_flag(0x40000)==1,"a swizzled border texture at a fresh surface's address is stored and read (B)");down();}
++ {up();m(M_SURFACE_FORMAT,0x14D);draw_triangle();u32 tr[4];eng_current_target_set(tr);const int r32=g.surfaces[tr[0]].fmt==RSX_BE_FMT_R32F;m(M_COLOR_A_OFFSET,0x90000);m(M_SURFACE_FORMAT,0x148);draw_triangle();
++  m(M_TEX_UNIT+0x00,0x40000);m(M_TEX_UNIT+4,1|(2<<4)|(0xBC<<8)|(1<<16));m(M_TEX_UNIT+0x18,(16<<16)|16);m(0x1840,1024);draw_triangle();
++  T(r32&&s_bind_src[0]=='G'&&g.reads_b_stored==0&&g.reads_b_refused==1,"a border texture over an R32F surface is not stored and reads guest memory (G)");down();}
+ #define PUT(ea,n) do{if(g_gcm_spu_put_observer)g_gcm_spu_put_observer((ea),(n));}while(0)
+  /* An SPU PUT into a display buffer is a write even when it carries the bytes already there
+   * (D113): GT6's SPU puts the same paused picture every frame while the RSX draws the

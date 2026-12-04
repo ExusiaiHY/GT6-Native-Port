@@ -1,0 +1,316 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] RSX engine: textures that read part of another colour
+ surface; an NV3089 push retags a display buffer
+
+Upstream: not yet submitted; written to be upstreamed (generic)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0062)
+
+What: (1) a texture naming a colour surface that is not a target of the
+draw was bound as the whole tracked surface, whatever the texture's own
+size. With normalised coordinates a 465x536 texture of a 2048x2176
+surface then read the surface's whole extent: Gran Turismo 6's player
+page composited its scratch into a 154x94 box (0.455 x 0.246 of the
+panel) instead of over the panel. When the texture is smaller than the
+surface, at the surface's pitch and a compatible format and not
+antialiased (the test the current-target path already applies,
+eng_color_feedback_subrect), it now binds a copy of the surface's
+top-left w x h through the backend's color_snapshot_rect (pass-dump
+source 's'); otherwise as before.
+(2) a linear texture whose address lies inside a colour surface (past
+its start, at its pitch, a compatible format, its rows inside it) binds
+a copy of that rectangle through a new optional backend call,
+color_snapshot_region (pass-dump source 'i'), instead of guest memory
+the engine never wrote. GT6 reads the second 576x324 tile of its FP16
+scratch (0x022C0000, pitch 8192) as a texture at 0x02548000; with (1)
+in, those stale guest bytes filled the drive's post-process picture.
+The Metal backend implements it with the rectangle copy and a source
+origin (the snapshot record's sc[0], sc[1]).
+(3) rsx_draw_engine_guest_wrote pushed an NV3089 write into a surface
+without retagging it (0059), so the next bind of a display buffer saw
+the changed guest words and took the whole buffer from guest memory,
+erasing the RSX draws made after the push. It now retags after the push.
+Reference: RPCS3's behaviour only, no emulator code: its surface cache
+resolves a texture address inside a colour surface to that part of the
+surface, as (2) does (credited in THIRD-PARTY-NOTICES and D87, batch 4
+review M-5); (1) is the engine's own rectangle-copy rule (D70, D83).
+Tests: libs/video/tests/test_color_feedback_engine.c: a same-size
+texture of another surface still binds the surface, a smaller one binds
+a top-left copy (failed before), no copy without the backend call; a
+texture inside another surface binds a copy of that rectangle, not at
+another pitch, not without the backend call (failed before); an NV3089
+push is not taken again at the next bind (failed before).
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 1834b76..30dc07f 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -975,6 +975,9 @@ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32
+         return;
+     }
+     eng_guest_wrote_slot(slot, location, offset, pitch, x / 4u, y, w, h);
++    /* The surface now holds what guest memory holds: the next bind must not
++     * take the buffer again over the draws made after this push (D85). */
++    eng_retag(slot);
+ }
+ 
+ static void eng_guest_wrote_slot(u32 slot, u32 location, u32 offset, u32 pitch,
+@@ -2632,6 +2635,59 @@ static int eng_color_feedback_subrect(const eng_surface* s, const rsx_dsp_textur
+     return eng_color_feedback_compatible(&rect, t, sf);
+ }
+ 
++/* The same test for a surface that is not a target of the draw: the
++ * surface's own format and antialiasing stand in for the pass's. */
++static int eng_sampled_subrect(const eng_surface* s, const rsx_dsp_texture* t)
++{
++    rsx_dsp_surface sf;
++    memset(&sf, 0, sizeof sf);
++    switch (s->fmt) {
++    case RSX_BE_FMT_R8G8B8A8:      sf.color_format = 8;  break;
++    case RSX_BE_FMT_R16G16B16A16F: sf.color_format = 11; break;
++    case RSX_BE_FMT_R32G32B32A32F: sf.color_format = 12; break;
++    case RSX_BE_FMT_R32F:          sf.color_format = 13; break;
++    default: return 0;
++    }
++    sf.raster_type = 1;
++    sf.aa_sx = s->aa_grid & 0xFFu;
++    sf.aa_sy = s->aa_grid >> 8;
++    return eng_color_feedback_subrect(s, t, &sf);
++}
++
++/* The colour surface whose memory holds linear texture `t` at an offset past
++ * its start, at the surface's pitch, in a format the texture reads as is, with
++ * the texture's rows inside the surface: the slot, with the rectangle's
++ * origin in pixels, or -1. The innermost (highest-addressed) surface wins. */
++static int eng_surface_containing(const rsx_dsp_texture* t, u32* x, u32* y)
++{
++    if (!t->pitch || !(t->format & 0x20u) || t->dimension != 2 || t->cubemap ||
++        t->mipmaps > 1 || t->depth > 1 || !t->width || !t->height) return -1;
++    const u32 base = t->format & 0x9fu;
++    int best = -1;
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        const eng_surface* s = &g.surfaces[i];
++        if (!s->handle || s->location != t->location || t->offset <= s->offset ||
++            s->pitch != t->pitch || s->aa_grid > 0x101u) continue;
++        u32 bpp = 0;
++        switch (s->fmt) {
++        case RSX_BE_FMT_R8G8B8A8:        if (base == 0x85u) bpp = 4; break;
++        case RSX_BE_FMT_R16G16B16A16F:   if (base == 0x9au) bpp = 8; break;
++        case RSX_BE_FMT_R32G32B32A32F:   if (base == 0x9bu) bpp = 16; break;
++        case RSX_BE_FMT_R32F:            if (base == 0x9cu) bpp = 4; break;
++        default: break;
++        }
++        if (!bpp) continue;
++        const u32 d = t->offset - s->offset, row = d / s->pitch, col = d % s->pitch;
++        if (col % bpp || col + t->width * bpp > s->pitch || col / bpp + t->width > s->w ||
++            row + t->height > s->h) continue;
++        if (best >= 0 && g.surfaces[best].offset > s->offset) continue;
++        best = (int)i;
++        *x = col / bpp;
++        *y = row;
++    }
++    return best;
++}
++
+ static void pd_drop(const char* why);
+ 
+ static u32 eng_color_feedback_failure(u32 unit, const eng_surface* s,
+@@ -2661,7 +2717,10 @@ static u32 eng_color_feedback_failure(u32 unit, const eng_surface* s,
+  * converted on the GPU (eng_zdepth_as_color), g a zeta stored to guest memory
+  * and uploaded, r a copy of the current target's top-left rectangle, f a copy
+  * of the whole current target, R a colour surface stored to guest memory and
+- * reinterpreted, S a colour surface sampled directly, Z a depth snapshot found
++ * reinterpreted, S a colour surface sampled directly, s a copy of a smaller
++ * texture's top-left rectangle of another colour surface, i a copy of the
++ * rectangle of a colour surface that holds the texture's address past its
++ * start, Z a depth snapshot found
+  * by address alone, G guest memory. */
+ static char s_bind_src[RSX_BE_MAX_TEXTURES];
+ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -2793,12 +2852,32 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+             continue;
+         }
+         if (sampled >= 0) {
++            /* A texture smaller than the surface at its address reads the
++             * surface's top-left w x h, not the whole surface: bound whole,
++             * normalised coordinates spread the texture over every pixel the
++             * surface was ever given. Gran Turismo 6's page composites the
++             * left 465x536 of its 2048x2176 scratch, and drew it into a
++             * 154x94 box (0.455 x 0.246 of the panel, the scratch's drawn
++             * 932x536 over 2048x2176). It gets its own top-left copy, as a
++             * smaller read of the current target does (s). */
++            eng_surface* ss = &g.surfaces[sampled];
++            u32 src = ss->handle;
++            char letter = 'S';
++            if (g.be->color_snapshot_rect && eng_sampled_subrect(ss, &t)) {
++                const u32 copy = g.be->color_snapshot_rect(g.be->user, ss->handle,
++                                                           t.width, t.height, ss->w, ss->h);
++                if (copy) {
++                    if (ss->feedback_rect) g.be->texture_release(g.be->user, ss->feedback_rect);
++                    ss->feedback_rect = copy;
++                    src = copy;
++                    letter = 's';
++                }
++            }
+             const u32 view = g.be->surface_view
+-                ? g.be->surface_view(g.be->user, g.surfaces[sampled].handle,
+-                                     t.remap & 0xFFFFu, t.format)
++                ? g.be->surface_view(g.be->user, src, t.remap & 0xFFFFu, t.format)
+                 : 0;
+-            textures[u] = view ? view : g.surfaces[sampled].handle;
+-            s_bind_src[u] = 'S';
++            textures[u] = view ? view : src;
++            s_bind_src[u] = letter;
+             continue;
+         }
+         if (base_fmt == RSX_TEX_FMT_DEPTH24_D8) {
+@@ -2812,6 +2891,31 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+                 }
+             if (textures[u]) { s_bind_src[u] = 'Z'; continue; }
+         }
++        /* A linear texture whose address lies inside a colour surface, at the
++         * surface's pitch and a compatible format: that rectangle of the
++         * surface, not guest memory the engine never wrote. Gran Turismo 6
++         * reads the second 576x324 tile of its FP16 scratch (0x022C0000,
++         * pitch 8192) as a texture at 0x02548000, row 324 of it; from guest
++         * memory that was stale bytes, saturated patches in the drive. */
++        if (surface_at < 0 && zsrc < 0 && !compressed && g.be->color_snapshot_region) {
++            u32 rx = 0, ry = 0;
++            const int in = eng_surface_containing(&t, &rx, &ry);
++            if (in >= 0) {
++                eng_surface* cs = &g.surfaces[in];
++                cs->last_use = g.frames;
++                const u32 copy = g.be->color_snapshot_region(g.be->user, cs->handle, rx, ry,
++                                                             t.width, t.height, cs->w, cs->h);
++                if (copy) {
++                    if (cs->feedback_rect) g.be->texture_release(g.be->user, cs->feedback_rect);
++                    cs->feedback_rect = copy;
++                    const u32 view = g.be->surface_view
++                        ? g.be->surface_view(g.be->user, copy, t.remap & 0xFFFFu, t.format) : 0;
++                    textures[u] = view ? view : copy;
++                    s_bind_src[u] = 'i';
++                    continue;
++                }
++            }
++        }
+         textures[u] = eng_texture_slot(t.location, t.offset, t.format,
+                                        t.width, t.height, t.mipmaps, t.pitch,
+                                        (int)t.cubemap, t.remap & 0xFFFFu,
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index 8ed2d41..1e17d53 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -313,6 +313,12 @@ typedef struct rsx_draw_backend {
+      * buffer's address has another layout. */
+     void (*present_rect)(void* user, u32 surface, u32 w, u32 h);
+ 
++    /* Optional. As color_snapshot_rect, but of the w x h guest pixels at
++     * (x, y): a texture whose address lies inside a colour surface, at its
++     * pitch, reads that rectangle of it. NULL keeps such reads in guest
++     * memory. Appended last so existing initialisers are unchanged. */
++    u32 (*color_snapshot_region)(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
++                                 u32 full_w, u32 full_h);
+ } rsx_draw_backend;
+ 
+ /* ---- the engine --------------------------------------------------------- */
+diff --git a/libs/video/rsx_metal_backend.m b/libs/video/rsx_metal_backend.m
+index a571e32..c8bbd75 100644
+--- a/libs/video/rsx_metal_backend.m
++++ b/libs/video/rsx_metal_backend.m
+@@ -3225,6 +3225,20 @@ static u32 eng_color_snapshot_rect(void* user, u32 surface, u32 w, u32 h, u32 fu
+     return copy;
+ }
+ 
++/* As eng_color_snapshot_rect, but of the w x h guest pixels at (x, y). */
++static u32 eng_color_snapshot_region(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
++                                     u32 full_w, u32 full_h)
++{
++    id<MTLTexture> src = eng_obj(surface);
++    if (!src || !full_w || !full_h || x + w > full_w || y + h > full_h) { s_eng_dropped++; return 0; }
++    const u32 copy = eng_color_snapshot_rect(user, surface, w, h, full_w, full_h);
++    if (!copy) return 0;
++    EngRecord* r = &s_eng_rec[s_eng_rec_count - 1];
++    r->sc[0] = (u32)(((u64)x * [src width]) / full_w);
++    r->sc[1] = (u32)(((u64)y * [src height]) / full_h);
++    return copy;
++}
++
+ static u32 eng_depth_target_create(void* user, u32 w, u32 h)
+ {
+     (void)user;
+@@ -3962,15 +3976,17 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
+             id<MTLTexture> dst = eng_obj(r->resolve_dst);
+             /* dst is the whole target, or its top-left rectangle
+              * (eng_color_snapshot_rect). */
+-            if (!src || !dst || [dst width] > [src width] ||
+-                [dst height] > [src height] || [src pixelFormat] != [dst pixelFormat]) {
++            /* sc[0], sc[1]: the rectangle's origin in the source
++             * (eng_color_snapshot_region); 0, 0 otherwise. */
++            if (!src || !dst || r->sc[0] + [dst width] > [src width] ||
++                r->sc[1] + [dst height] > [src height] || [src pixelFormat] != [dst pixelFormat]) {
+                 s_eng_dropped++; continue;
+             }
+             id<MTLBlitCommandEncoder> copy = [cb blitCommandEncoder];
+             if (!copy) { s_eng_dropped++; continue; }
+             s_ft_copies++;
+             [copy copyFromTexture:src sourceSlice:0 sourceLevel:0
+-                   sourceOrigin:MTLOriginMake(0, 0, 0)
++                   sourceOrigin:MTLOriginMake(r->sc[0], r->sc[1], 0)
+                      sourceSize:MTLSizeMake([dst width], [dst height], 1)
+                       toTexture:dst destinationSlice:0 destinationLevel:0
+               destinationOrigin:MTLOriginMake(0, 0, 0)];
+@@ -4645,6 +4661,7 @@ static const rsx_draw_backend s_engine_backend = {
+     .depth_readback       = eng_depth_readback,
+     .color_snapshot       = eng_color_snapshot,
+     .color_snapshot_rect  = eng_color_snapshot_rect,
++    .color_snapshot_region = eng_color_snapshot_region,
+     .depth_as_color       = eng_depth_as_color,
+     .pipeline_create      = eng_pipeline_create,
+     .pipeline_release     = eng_pipeline_release,
+diff --git a/libs/video/tests/test_color_feedback_engine.c b/libs/video/tests/test_color_feedback_engine.c
+index cf721a9..60119bb 100644
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -13,7 +13,10 @@ static u32 view(void* user,u32 src,u32 remap,u32 fmt){return fail_view?0:stub_su
+ static void up(void){engine_up();feedback_backend=g_stub_backend;rsx_draw_engine_set_backend(&feedback_backend);copies=0;fail_copy=fail_view=0;feedback_backend.color_snapshot=snapshot;feedback_backend.surface_view=view;m(M_SURFACE_FORMAT,0x148);m(M_COLOR_A_PITCH,1024);bind_texture_unit(RSX_LOCATION_LOCAL,0x40000);m(M_TEX_UNIT+0x18,(256<<16)|256);m(0x1840,1024);}
+ static void down(void){engine_down();feedback_backend.color_snapshot=NULL;feedback_backend.surface_view=stub_surface_view;}
+ static unsigned rect_copies; static u32 rect_w, rect_h, rect_fw, rect_fh;
+-static u32 snap_rect(void* user,u32 src,u32 w,u32 h,u32 fw,u32 fh){(void)user;(void)src;rect_copies++;rect_w=w;rect_h=h;rect_fw=fw;rect_fh=fh;return stub_handle();}
++static u32 rect_seen, rect_src;
++static unsigned region_copies; static u32 region_x, region_y, region_w, region_h;
++static u32 snap_region(void* user,u32 src,u32 x,u32 y,u32 w,u32 h,u32 fw,u32 fh){(void)user;(void)src;(void)fw;(void)fh;region_copies++;region_x=x;region_y=y;region_w=w;region_h=h;return stub_handle();}
++static u32 snap_rect(void* user,u32 src,u32 w,u32 h,u32 fw,u32 fh){(void)user;rect_src=src;rect_copies++;rect_w=w;rect_h=h;rect_fw=fw;rect_fh=fh;return rect_seen=stub_handle();}
+ static void rejection(u32 method,u32 value){up();m(method,value);draw_triangle();T(!stub.n_draw&&copies==0,"unsupported layout rejects before draw or copy");down();}
+ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+  up();draw_triangle();T(copies==1&&stub.n_draw==1,"own target snapshots before emitted draw");T(source_seen==stub.bound_surface&&snapshot_seen==stub.bound_tex[0]&&source_seen!=snapshot_seen,"own target binds distinct copied texture");T(stub.n_texture_create==0,"own target avoids stale guest upload");u32 prior=snapshot_seen;draw_triangle();T(copies==2&&snapshot_seen!=prior&&!stub.alive[prior],"next draw has fresh copy and retires old one");u32 last=snapshot_seen;down();T(!stub.alive[last],"shutdown releases last copy");
+@@ -43,6 +46,22 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+   * rectangle: copied and bound when the backend can copy one, rejected on an AA target. */
+  up();rect_copies=0;feedback_backend.color_snapshot_rect=snap_rect;m(M_TEX_UNIT+0x18,(128<<16)|64);draw_triangle();T(rect_copies==1&&rect_w==128&&rect_h==64&&rect_fw==256&&rect_fh==256&&copies==0&&stub.n_draw==1,"top-left rectangle of the own target is copied and bound");feedback_backend.color_snapshot_rect=NULL;down();
+  up();rect_copies=0;feedback_backend.color_snapshot_rect=snap_rect;m(M_SURFACE_FORMAT,0x148|(3u<<12));m(M_TEX_UNIT+0x18,(128<<16)|64);draw_triangle();T(rect_copies==0&&!stub.n_draw,"antialiased target keeps rejecting rectangle reads");feedback_backend.color_snapshot_rect=NULL;down();
++ /* The same for a colour surface that is not a target of the draw: a smaller texture at its
++  * address reads its top-left rectangle, not the whole surface spread over the texture's
++  * coordinates (GT6's page composites the left 465x536 of its 2048x2176 scratch, D87); a
++  * texture of the surface's own size still binds the surface itself. */
++ {up();feedback_backend.color_snapshot_rect=snap_rect;draw_triangle();u32 tr[4];eng_current_target_set(tr);const u32 src=g.surfaces[tr[0]].handle;
++  m(M_COLOR_A_OFFSET,0x50000);rect_copies=0;copies=0;draw_triangle();T(rect_copies==0&&copies==0&&stub.n_draw==2&&s_bind_src[0]=='S',"a same-size texture of another surface binds that surface");
++  m(M_TEX_UNIT+0x18,(128<<16)|64);draw_triangle();T(rect_copies==1&&rect_src==src&&rect_w==128&&rect_h==64&&rect_fw==256&&rect_fh==256&&copies==0&&stub.n_draw==3&&s_bind_src[0]=='s',"a smaller texture of another surface binds a copy of its top-left rectangle");
++  feedback_backend.color_snapshot_rect=NULL;draw_triangle();T(stub.n_draw==4&&s_bind_src[0]=='S',"without a rectangle copy the surface is bound as before");down();}
++ /* A linear texture whose address lies inside another colour surface, at its pitch, reads
++  * that rectangle of the surface (GT6 reads row 324 of its FP16 scratch as a texture at
++  * 0x02548000); at another pitch it stays a guest upload. */
++ {up();feedback_backend.color_snapshot_region=snap_region;draw_triangle();m(M_COLOR_A_OFFSET,0x50000);region_copies=0;
++  m(M_TEX_UNIT+0x00,0x40000+16*1024+32*4);m(M_TEX_UNIT+0x18,(64<<16)|32);unsigned before=stub.n_texture_create;draw_triangle();
++  T(region_copies==1&&region_x==32&&region_y==16&&region_w==64&&region_h==32&&s_bind_src[0]=='i'&&stub.n_texture_create==before,"a texture inside another surface binds a copy of that rectangle");
++  m(0x1840,512);draw_triangle();T(region_copies==1&&s_bind_src[0]=='G',"at another pitch it is a guest upload");
++  feedback_backend.color_snapshot_region=NULL;m(0x1840,1024);draw_triangle();T(region_copies==1&&s_bind_src[0]=='G',"without the backend call it is a guest upload");down();}
+  /* A rectangle whose rows fit the pitch reads the target's top-left even when the tracked
+   * surface is wider than that pitch holds at this format: GT6 renders FP16 into a 2048x2176
+   * target first made as RGBA8 at pitch 8192 (1024 FP16 pixels a row), then samples 576x324
+@@ -69,5 +88,7 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+   T(g_written.n==1&&g_written.surface==h&&g_written.x==0&&g_written.y==0&&g_written.w==256&&g_written.h==128,"a guest write into a display buffer is taken into its surface before the next draw");
+   draw_triangle();T(g_written.n==1,"it is taken once");
+   rsx_draw_engine_guest_read(RSX_LOCATION_LOCAL,0x40000,1024,256,128);draw_triangle();T(g_written.n==1,"the engine's own store to guest memory is not taken back");
+-  m(M_COLOR_A_OFFSET,0x50000);eng_current_target_set(tr);memset(vm_base+GUEST_LOCAL_EA+0x50000u+48u*1024u+96u*4u,0x7F,8);draw_triangle();T(g_written.n==1,"a surface that is not a display buffer is not reloaded");down();}
++  memset(vm_base+GUEST_LOCAL_EA+0x40000u+48u*1024u+96u*4u,0x3C,8);rsx_draw_engine_guest_wrote(RSX_LOCATION_LOCAL,0x40000,1024,256,128);T(g_written.n==2,"an NV3089 write into a display buffer is pushed into its surface");
++  draw_triangle();T(g_written.n==2,"a pushed write is not taken again at the next bind, over the draws since");
++  m(M_COLOR_A_OFFSET,0x50000);eng_current_target_set(tr);memset(vm_base+GUEST_LOCAL_EA+0x50000u+48u*1024u+96u*4u,0x7F,8);draw_triangle();T(g_written.n==2,"a surface that is not a display buffer is not reloaded");down();}
+  free(vm_base);printf("engine feedback checks=%u failures=%u\n",checks,failures);return failures?1:0;}

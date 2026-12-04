@@ -1,0 +1,63 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] RSX engine: a top-left rectangle read checks its layout over
+ the rectangle, not the whole tracked target
+
+Upstream: not yet submitted; written to be upstreamed (generic)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0056)
+
+What: 0045 binds a texture over the top-left rectangle of the target being
+drawn when its layout matches the target's. The check measured a row as
+the tracked surface's whole width, and a surface is tracked at the largest
+extent any pass gave it. Gran Turismo 6 makes its 0x022C0000 scratch target
+as a 2048x2176 RGBA8 surface at pitch 8192 and later renders FP16 into it
+at the same pitch (1024 pixels a row), then samples 576x324, 480x540,
+120x67 and other rectangles of it: 2048 FP16 pixels are wider than the
+pitch, so every such read was "rejected colour feedback" and its draw
+dropped (nine draws a frame on the first-run player page, in the chain
+after the car render). The layout is now checked over the rectangle that
+is read: its rows must fit the pitch; texel (x, y) is then pixel (x, y),
+as on the RSX. A rectangle wider than the pitch holds is still rejected.
+Reference: the RSX surface and texture addressing (a texture and a colour
+target at one offset and pitch read the same memory); no emulator code.
+Tests: libs/video/tests/test_color_feedback_engine.c: a 576x324 FP16 read
+of a 2048x2176 target at pitch 8192 is accepted (it was rejected); an
+1100-wide one is still rejected.
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index dd4de6da..e0b3c520 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -2495,10 +2495,15 @@ static int eng_color_feedback_subrect(const eng_surface* s, const rsx_dsp_textur
+     if (sf->aa_sx > 1 || sf->aa_sy > 1) return 0;
+     if (!t->width || !t->height || t->width > s->w || t->height > s->h ||
+         (t->width == s->w && t->height == s->h)) return 0;
+-    eng_surface full = *s;
+-    rsx_dsp_texture whole = *t;
+-    whole.width = s->w; whole.height = s->h;
+-    return eng_color_feedback_compatible(&full, &whole, sf);
++    /* The layout is checked over the rectangle read, not the whole tracked
++     * surface: a target is tracked at the largest extent any pass gave it, so
++     * a 2048-wide RGBA8 surface at pitch 8192 later rendered as FP16 (1024
++     * pixels a row at that pitch) is still 2048 wide here. Its texel (x, y)
++     * is pixel (x, y) wherever the rectangle's rows fit the pitch, which is
++     * what eng_color_feedback_compatible checks for a rectangle-sized view. */
++    eng_surface rect = *s;
++    rect.w = t->width; rect.h = t->height;
++    return eng_color_feedback_compatible(&rect, t, sf);
+ }
+ 
+ static void pd_drop(const char* why);
+diff --git a/libs/video/tests/test_color_feedback_engine.c b/libs/video/tests/test_color_feedback_engine.c
+index 044d6e4b..758a62ce 100644
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -43,4 +43,9 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+   * rectangle: copied and bound when the backend can copy one, rejected on an AA target. */
+  up();rect_copies=0;feedback_backend.color_snapshot_rect=snap_rect;m(M_TEX_UNIT+0x18,(128<<16)|64);draw_triangle();T(rect_copies==1&&rect_w==128&&rect_h==64&&rect_fw==256&&rect_fh==256&&copies==0&&stub.n_draw==1,"top-left rectangle of the own target is copied and bound");feedback_backend.color_snapshot_rect=NULL;down();
+  up();rect_copies=0;feedback_backend.color_snapshot_rect=snap_rect;m(M_SURFACE_FORMAT,0x148|(3u<<12));m(M_TEX_UNIT+0x18,(128<<16)|64);draw_triangle();T(rect_copies==0&&!stub.n_draw,"antialiased target keeps rejecting rectangle reads");feedback_backend.color_snapshot_rect=NULL;down();
++ /* A rectangle whose rows fit the pitch reads the target's top-left even when the tracked
++  * surface is wider than that pitch holds at this format: GT6 renders FP16 into a 2048x2176
++  * target first made as RGBA8 at pitch 8192 (1024 FP16 pixels a row), then samples 576x324
++  * of it; a row wider than the pitch still rejects. */
++ {rsx_dsp_surface sf={.color_format=11,.raster_type=1,.aa_sx=1,.aa_sy=1};eng_surface s={.w=2048,.h=2176,.fmt=RSX_BE_FMT_R16G16B16A16F,.pitch=8192};rsx_dsp_texture t={.format=0xFA,.dimension=2,.width=576,.height=324,.mipmaps=1,.pitch=8192,.depth=1};T(eng_color_feedback_subrect(&s,&t,&sf),"FP16 rectangle within the pitch of a wider tracked target is read");t.width=1100;T(!eng_color_feedback_subrect(&s,&t,&sf),"FP16 rectangle wider than the pitch holds is rejected");}
+  free(vm_base);printf("engine feedback checks=%u failures=%u\n",checks,failures);return failures?1:0;}

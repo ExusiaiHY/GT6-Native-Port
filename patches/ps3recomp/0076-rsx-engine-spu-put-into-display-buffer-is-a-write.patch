@@ -1,0 +1,176 @@
+From: Gran Turismo 6 for Mac <https://github.com/Wooloomooloo2/Gran-Turismo-6-Mac>
+Subject: [PATCH] rsx engine: an SPU PUT into a display buffer is a write, even
+ of the same bytes
+
+Upstream: not yet submitted; written to be upstreamed (generic, no title names
+in the code paths)
+Licence: MIT, as ps3recomp (see its LICENSE); offered under the same terms
+Base: ps3recomp 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514 (after 0001-0075)
+
+What: the engine takes a display buffer's guest memory into its surface when
+a CPU or an SPU wrote it outside the engine (0059), detected by sampling 16
+words of that memory. A write of the same bytes again changes no word, so it
+was never taken. On RSX that write still replaces the memory the RSX drew into
+since. Gran Turismo 6's SPU puts the same picture into its display buffer every
+frame while the drive is paused behind a tutorial box, and the RSX draws the
+box and a dimming over it without a clear: with the words unchanged the surface
+kept the previous frame's dimmed pixels, the dimming piled up frame after frame
+and the picture under the box went black within a few frames.
+
+Now cellGcmSys's SPU PUT watch (gcm_note_spu_put, already called for every
+SPU PUT) also reports each PUT through g_gcm_spu_put_observer; the engine
+installs it at init and counts the PUTs that land in each registered display
+buffer's range. A display buffer whose count moved since the engine last knew
+its memory (a take, its own store) is taken as if its words had changed.
+
+Test: libs/video/tests/test_color_feedback_engine.c, run by
+tools/test_color_feedback_engine.py: a PUT of unchanged bytes into a display
+buffer is taken before the next draw, once; PUTs just past or before the
+buffer are not; a PUT is taken before the buffer is read as a texture. Five of
+the new checks fail on the old code. test_rsx_draw_engine.c defines the
+observer pointer cellGcmSys would.
+---
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 266ae6c3..8e497505 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1799,8 +1799,13 @@ void gcm_forget_spu_blocks(void)
+     s_spu_blk_w = 0;
+ }
+ 
++/* Also told every SPU PUT (the draw engine counts those into display buffers,
++ * D113); NULL until the engine comes up. */
++void (*g_gcm_spu_put_observer)(u32 ea, u32 size) = 0;
++
+ void gcm_note_spu_put(u32 ea, u32 size)
+ {
++    if (g_gcm_spu_put_observer && size) g_gcm_spu_put_observer(ea, size);
+     if (!size || size > 0x40000u) return;
+     u32 room = 0;
+     u32 io = gcm_ea2io_range(ea, &room);
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 83e32008..3c4ce0a9 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -120,6 +120,7 @@ typedef struct {
+     u32 last_use;           /* g.frames when last bound, sampled or presented */
+     u64 guest_tag;          /* sampled guest words when last in step (D85)   */
+     int guest_tagged;       /* guest_tag holds a sample                      */
++    u32 put_seen;           /* its display buffer's SPU PUT count then       */
+ } eng_surface;
+ 
+ typedef struct {
+@@ -1170,6 +1171,35 @@ static void eng_guest_wrote_slot(u32 slot, u32 location, u32 offset, u32 pitch,
+  * shared with zeta stores through guest memory (D71) and larger clips. */
+ #define ENG_TAG_GRID 4u
+ 
++/* SPU PUTs into each registered display buffer's memory, counted (cellGcmSys
++ * reports every SPU PUT through g_gcm_spu_put_observer). The sampled words
++ * cannot see a write of the same bytes again: Gran Turismo 6's SPU puts the
++ * same paused picture into its display buffer every frame while the RSX draws
++ * the tutorial box and its dimming over it, so with the words unchanged the
++ * surface was never reloaded, the dimming piled up frame on frame and the
++ * picture under the box went black. On RSX the PUT replaces the memory the
++ * RSX drew into, whatever bytes it carries, so a PUT since the engine last
++ * knew the memory is a change too. Written by SPU threads, read here. */
++static struct { u32 ea_lo, ea_hi; } s_db_range[8];
++static u32 s_db_puts[8];
++
++extern void (*g_gcm_spu_put_observer)(u32 ea, u32 size);
++
++static void eng_note_spu_put(u32 ea, u32 size)
++{
++    for (u32 i = 0; i < 8; i++) {
++        const u32 lo = __atomic_load_n(&s_db_range[i].ea_lo, __ATOMIC_RELAXED);
++        const u32 hi = __atomic_load_n(&s_db_range[i].ea_hi, __ATOMIC_RELAXED);
++        if (hi > lo && ea < hi && ea + size > lo)
++            __atomic_add_fetch(&s_db_puts[i], 1u, __ATOMIC_RELEASE);
++    }
++}
++
++static u32 eng_db_puts(const eng_display_buffer* d)
++{
++    return __atomic_load_n(&s_db_puts[d - g.display_buffers], __ATOMIC_ACQUIRE);
++}
++
+ static const eng_display_buffer* eng_display_buffer_at(const eng_surface* s)
+ {
+     for (u32 i = 0; i < 8; i++) {
+@@ -1206,6 +1236,7 @@ static void eng_retag(u32 slot)
+     const eng_display_buffer* d = eng_display_buffer_at(s);
+     if (!d) return;
+     const u32 w = s->w < d->width ? s->w : d->width, h = s->h < d->height ? s->h : d->height;
++    s->put_seen = eng_db_puts(d);
+     if (!eng_guest_tag(s, w, h, &s->guest_tag)) s->guest_tagged = 0;
+ }
+ 
+@@ -1220,9 +1251,11 @@ static int eng_take_guest_writes(u32 slot)
+     const u32 w = s->w < d->width ? s->w : d->width, h = s->h < d->height ? s->h : d->height;
+     if (!w || !h || s->pitch < w * 4u) return 0;
+     u64 tag;
++    const u32 puts = eng_db_puts(d);
+     if (!eng_guest_tag(s, w, h, &tag)) return 0;
+-    const int changed = s->guest_tagged && tag != s->guest_tag;
++    const int changed = s->guest_tagged && (tag != s->guest_tag || puts != s->put_seen);
+     s->guest_tag = tag;
++    s->put_seen = puts;
+     s->guest_tagged = 1;
+     if (!changed) return 0;
+     { static u32 logs = 0; if (PS3_LOG_FIRST(logs, 8))
+@@ -4311,6 +4344,7 @@ int rsx_draw_engine_init(u32 width, u32 height)
+     sink.immediate_vertex = sink_immediate_vertex;
+     sink.flip             = sink_flip;
+     rsx_dispatch_init(&g.rsx, &sink);
++    g_gcm_spu_put_observer = eng_note_spu_put;
+     g.ready = 1;
+     /* Display buffers the title registered before the backend came up. */
+     cellGcm_replay_display_buffers_to_engine();
+@@ -4373,6 +4407,10 @@ void rsx_draw_engine_set_display_buffer(u32 buffer_id, u32 location, u32 offset,
+     d->width = width;
+     d->height = height;
+     d->valid = width && height;
++    /* The guest range SPU PUTs are counted against (eng_note_spu_put). */
++    const u32 ea = d->valid ? cellGcmResolveLocated(location == RSX_LOCATION_LOCAL, offset) : 0u;
++    __atomic_store_n(&s_db_range[buffer_id].ea_lo, ea, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_db_range[buffer_id].ea_hi, ea ? ea + pitch * height : 0u, __ATOMIC_RELAXED);
+ }
+ 
+ void rsx_draw_engine_flush(void)
+diff --git a/libs/video/tests/test_color_feedback_engine.c b/libs/video/tests/test_color_feedback_engine.c
+index fe86d87b..e4b2a56d 100644
+--- a/libs/video/tests/test_color_feedback_engine.c
++++ b/libs/video/tests/test_color_feedback_engine.c
+@@ -150,6 +150,20 @@ int main(void){vm_base=calloc(1,GUEST_BYTES);ppu_vm_size=GUEST_BYTES;
+   /* The texture unit moves off the display buffer first: 0x50000 lies inside its rows, so a
+    * read of it would take this write (0069). */
+   bind_texture_unit(RSX_LOCATION_LOCAL,0xC0000);m(M_COLOR_A_OFFSET,0x50000);eng_current_target_set(tr);memset(vm_base+GUEST_LOCAL_EA+0x50000u+48u*1024u+96u*4u,0x7F,8);draw_triangle();T(g_written.n==2,"a surface that is not a display buffer is not reloaded");down();}
++#define PUT(ea,n) do{if(g_gcm_spu_put_observer)g_gcm_spu_put_observer((ea),(n));}while(0)
++ /* An SPU PUT into a display buffer is a write even when it carries the bytes already there
++  * (D113): GT6's SPU puts the same paused picture every frame while the RSX draws the
++  * tutorial box and its dimming over it; with the sampled words unchanged the surface was
++  * never reloaded and the dimming piled up into black. A PUT elsewhere changes nothing. */
++ {up();rsx_draw_engine_set_display_buffer(0,RSX_LOCATION_LOCAL,0x40000,1024,256,128);u32 tr[4];eng_current_target_set(tr);const u32 h=g.surfaces[tr[0]].handle;draw_triangle();g_written.n=0;
++  T(g_gcm_spu_put_observer!=NULL,"the engine watches SPU PUTs");
++  PUT(GUEST_LOCAL_EA+0x40000u+10u*1024u,1024u);draw_triangle();
++  T(g_written.n==1&&g_written.surface==h,"a PUT of unchanged bytes into a display buffer is taken before the next draw");
++  draw_triangle();T(g_written.n==1,"it is taken once");
++  PUT(GUEST_LOCAL_EA+0x40000u+128u*1024u,1024u);PUT(GUEST_LOCAL_EA+0x30000u,0x10000u);draw_triangle();
++  T(g_written.n==1,"PUTs just past or before the buffer are not");
++  rsx_draw_engine_guest_read(RSX_LOCATION_LOCAL,0x40000,1024,256,128);PUT(GUEST_LOCAL_EA+0x40000u+5u*1024u,64u);m(M_COLOR_A_OFFSET,0x80000);eng_current_target_set(tr);g_written.n=0;draw_triangle();
++  T(g.reads_db_taken>=1&&g_written.n==1,"a PUT is taken before the display buffer is read as a texture");down();}
+  /* A display buffer read as a texture takes its guest writes first (0069, D98): GT6's
+   * paused drive reads the display buffer the SPU wrote its picture into while the target is
+   * another surface; the read must see the SPU's picture, not the surface's stale pixels. */
+diff --git a/libs/video/tests/test_rsx_draw_engine.c b/libs/video/tests/test_rsx_draw_engine.c
+index ed45ed46..a5bfa813 100644
+--- a/libs/video/tests/test_rsx_draw_engine.c
++++ b/libs/video/tests/test_rsx_draw_engine.c
+@@ -58,6 +58,8 @@ u32 cellGcmResolveIO(u32 offset)
+ 
+ /* No cellGcmSys here: nothing was registered before the engine came up. */
+ void cellGcm_replay_display_buffers_to_engine(void) {}
++/* cellGcmSys's SPU PUT observer, which the engine installs (D113). */
++void (*g_gcm_spu_put_observer)(u32 ea, u32 size);
+ 
+ /* ---- the stub backend ---------------------------------------------------- */
+ 
