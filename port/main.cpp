@@ -57,6 +57,7 @@
 #include "gt6_paths.h"     /* GT6_DEFAULT_VFS_ROOT, GT6_DEFAULT_HDD0_ROOT, GT6_PATCHES_HASH (generated) */
 #include "gt6_images.h"    /* gt6_find_image: the build for an EMAIN.SELF (D44, D47) */
 #include "gt6_frame_clock.h"   /* the walker's poll interval and the tick grid (D129) */
+#include "gt6vol_vfs.h"    /* VirtualGTVol: PS3_VOL_LOOSE_ROOT / PS3_VOL_PURE_LOOSE overlay */
 #include "ps3emu/thread_name.h"
 #ifdef _WIN32
 extern "C" {
@@ -119,6 +120,12 @@ void     ppu_recomp_register(void);           /* generated: lifted table -> addr
 void     ppu_hle_init(void);                  /* firmware import NID -> HLE handler */
 void     ppu_sysprx_register(void);           /* boot-critical CRT (sys_initialize_tls, ...) */
 void     ppu_fs_register(void);               /* cellFs over the real game directory */
+typedef struct ps3_virtual_file_ops {
+    int      (*match_open)(const char* guest_path);
+    uint64_t (*size)(int handle);
+    int64_t  (*pread)(int handle, uint64_t offset, void* dst, size_t len);
+} ps3_virtual_file_ops;
+void     ps3_fs_set_virtual_file_ops(const ps3_virtual_file_ops* ops);
 void     lv2_init_syscalls(void);             /* the lv2 syscall table */
 int      ppu_run(uint32_t entry_opd, uint32_t stack_top);
 
@@ -946,6 +953,19 @@ int main(int argc, char** argv)
     ppu_hle_init();          /* firmware import NID -> HLE handlers */
     ppu_sysprx_register();   /* boot-critical CRT */
     ppu_fs_register();       /* cellFs over the game directory */
+    {
+        char vol_host[1400], pdipfs_host[1400];
+        snprintf(vol_host, sizeof vol_host, "%s/PS3_GAME/USRDIR/GT.VOL", ppu_vfs_root);
+        snprintf(pdipfs_host, sizeof pdipfs_host, "%sgame/%s/USRDIR/PDIPFS", s_hdd0_mapping, GT6_TITLE_ID);
+        if (gt6vol_vfs_init_ex(vol_host, pdipfs_host) == 1) {
+            static const ps3_virtual_file_ops vops = {
+                gt6vol_vfs_match_open,
+                gt6vol_vfs_handle_size,
+                gt6vol_vfs_handle_pread,
+            };
+            ps3_fs_set_virtual_file_ops(&vops);
+        }
+    }
     lv2_init_syscalls();     /* the lv2 syscall table */
 
     /* Install the guest-callback hook, then start the frame clock. It no-ops

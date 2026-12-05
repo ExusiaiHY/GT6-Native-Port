@@ -25,6 +25,8 @@ param(
     [switch]$NoUnlock60,
     [switch]$Perf,
     [switch]$NoTitleStats,
+    [string]$LooseRoot = "",
+    [switch]$PureLoose,
     [string[]]$ExtraArgs = @()
 )
 
@@ -83,6 +85,15 @@ $env:PS3_DMUX_PAMF  = "1"
 
 if ((Test-Path $ModRoot) -and ((Get-ChildItem $ModRoot -ErrorAction SilentlyContinue).Count -gt 0)) {
     $env:PS3_MOD_ROOT = $ModRoot
+}
+if ($LooseRoot) {
+    $env:PS3_VOL_LOOSE_ROOT = (Resolve-Path $LooseRoot).Path
+    if ($PureLoose) {
+        $env:PS3_VOL_PURE_LOOSE = "1"
+    } else {
+        Remove-Item Env:PS3_VOL_PURE_LOOSE -ErrorAction SilentlyContinue
+    }
+    Write-Host "[gt6vol-vfs] Loose-file root: $($env:PS3_VOL_LOOSE_ROOT) (PureLoose=$PureLoose)" -ForegroundColor Cyan
 }
 
 # NVIDIA RTX Vulkan 1.3 60 FPS tuning

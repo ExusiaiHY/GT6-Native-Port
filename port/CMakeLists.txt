@@ -419,7 +419,7 @@ target_include_directories(gt6 PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_BINARY_DIR}"
 )
-target_link_libraries(gt6 PRIVATE ps3recomp_runtime)
+target_link_libraries(gt6 PRIVATE ps3recomp_runtime gt6vol_lib)
 if(WIN32)
     target_link_libraries(gt6 PRIVATE winmm user32 gdi32 bcrypt dbghelp)
     target_compile_definitions(gt6 PRIVATE _CRT_SECURE_NO_WARNINGS)

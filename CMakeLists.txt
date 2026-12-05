@@ -7,7 +7,15 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 enable_testing()
-add_subdirectory(tools/gt6unpack)
+
+# gt6vol has zero external library requirements (auto-uses ZLIB when present, built-in RFC 1951 fallback otherwise).
+add_subdirectory(tools/gt6vol)
+
+# gt6unpack requires ZLIB (optional when building on Windows without vcpkg zlib).
+find_package(ZLIB QUIET)
+if(ZLIB_FOUND)
+    add_subdirectory(tools/gt6unpack)
+endif()
 
 # The game port: the translated program plus ps3recomp's runtime, built into one native
 # executable. Needs a translated tree outside the repository (port/CMakeLists.txt).

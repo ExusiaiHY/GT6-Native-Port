@@ -145,15 +145,17 @@ if ($ConfigureOnly) {
 }
 
 Write-Host ""
-Write-Host "[build] Compiling gt6.exe with Ninja (-j $Jobs)..." -ForegroundColor Cyan
-& $cmake --build $BuildDir --target gt6 -- -j $Jobs
+Write-Host "[build] Compiling gt6.exe and gt6vol.exe with Ninja (-j $Jobs)..." -ForegroundColor Cyan
+& $cmake --build $BuildDir --target gt6 gt6vol -- -j $Jobs
 if ($LASTEXITCODE -ne 0) { throw "Build failed (exit $LASTEXITCODE)" }
 
 $exePath = Join-Path $BuildDir "port\gt6.exe"
+$volExe  = Join-Path $BuildDir "tools\gt6vol\gt6vol.exe"
 $sw.Stop()
 Write-Host ""
 Write-Host "=================================================================" -ForegroundColor Green
 Write-Host "  BUILD SUCCEEDED in $([Math]::Round($sw.Elapsed.TotalSeconds, 1))s!" -ForegroundColor Green
-Write-Host "  Binary: $exePath" -ForegroundColor White
+Write-Host "  Game  : $exePath" -ForegroundColor White
+Write-Host "  VolCLI: $volExe" -ForegroundColor White
 Write-Host "  Launch: .\Play_GT6_Windows_NVIDIA.bat" -ForegroundColor White
 Write-Host "=================================================================" -ForegroundColor Green
