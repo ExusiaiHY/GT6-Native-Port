@@ -45,15 +45,26 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
  * Backend selection
  * -----------------------------------------------------------------------*/
 
+#ifdef __APPLE__
+  #include <TargetConditionals.h>
+#endif
+
 #if defined(PS3RECOMP_AUDIO_USE_SDL2)
-  #define AUDIO_BACKEND_SDL2    1
-  #define AUDIO_BACKEND_WASAPI  0
+  #define AUDIO_BACKEND_SDL2      1
+  #define AUDIO_BACKEND_WASAPI    0
+  #define AUDIO_BACKEND_COREAUDIO 0
 #elif defined(_WIN32)
-  #define AUDIO_BACKEND_SDL2    0
-  #define AUDIO_BACKEND_WASAPI  1
+  #define AUDIO_BACKEND_SDL2      0
+  #define AUDIO_BACKEND_WASAPI    1
+  #define AUDIO_BACKEND_COREAUDIO 0
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+  #define AUDIO_BACKEND_SDL2      0
+  #define AUDIO_BACKEND_WASAPI    0
+  #define AUDIO_BACKEND_COREAUDIO 1
 #else
-  #define AUDIO_BACKEND_SDL2    1
-  #define AUDIO_BACKEND_WASAPI  0
+  #define AUDIO_BACKEND_SDL2      1
+  #define AUDIO_BACKEND_WASAPI    0
+  #define AUDIO_BACKEND_COREAUDIO 0
 #endif
 
 #if AUDIO_BACKEND_WASAPI
@@ -94,6 +105,10 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
 
 #if AUDIO_BACKEND_SDL2
   #include <SDL2/SDL.h>
+#endif
+
+#if AUDIO_BACKEND_COREAUDIO
+  #include <AudioToolbox/AudioQueue.h>
 #endif
 
 /* Portable threading */
@@ -247,6 +262,141 @@ static u32 audio_backend_queued_samples(void)
 }
 
 #endif /* AUDIO_BACKEND_SDL2 */
+
+#if AUDIO_BACKEND_COREAUDIO
+
+#define CA_NUM_BUFFERS     4
+#define CA_RING_BLOCKS     12
+#define CA_RING_FRAMES     (CELL_AUDIO_BLOCK_SAMPLES * CA_RING_BLOCKS)
+
+static AudioQueueRef       s_ca_queue = NULL;
+static AudioQueueBufferRef s_ca_bufs[CA_NUM_BUFFERS];
+static float               s_ca_ring[CA_RING_FRAMES * 2];
+static u32                 s_ca_read_pos  = 0;
+static u32                 s_ca_write_pos = 0;
+static u32                 s_ca_count     = 0;
+static pthread_mutex_t     s_ca_lock      = PTHREAD_MUTEX_INITIALIZER;
+static volatile int        s_ca_running   = 0;
+
+static void ca_audio_callback(void* user_data, AudioQueueRef aq, AudioQueueBufferRef buf)
+{
+    (void)user_data;
+    if (!s_ca_running) return;
+    float* out = (float*)buf->mAudioData;
+    const u32 want = CELL_AUDIO_BLOCK_SAMPLES;
+
+    pthread_mutex_lock(&s_ca_lock);
+    u32 avail = s_ca_count;
+    u32 take = avail < want ? avail : want;
+    u32 first = CA_RING_FRAMES - s_ca_read_pos;
+    if (first > take) first = take;
+    if (first > 0) {
+        memcpy(out, &s_ca_ring[s_ca_read_pos * 2], first * 2 * sizeof(float));
+    }
+    if (take > first) {
+        memcpy(out + first * 2, &s_ca_ring[0], (take - first) * 2 * sizeof(float));
+    }
+    s_ca_read_pos = (s_ca_read_pos + take) % CA_RING_FRAMES;
+    s_ca_count -= take;
+    pthread_mutex_unlock(&s_ca_lock);
+
+    if (take < want) {
+        memset(out + take * 2, 0, (want - take) * 2 * sizeof(float));
+    }
+    buf->mAudioDataByteSize = want * 2 * sizeof(float);
+    AudioQueueEnqueueBuffer(aq, buf, 0, NULL);
+}
+
+static int audio_backend_init(void)
+{
+    AudioStreamBasicDescription fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.mSampleRate       = (Float64)CELL_AUDIO_SAMPLE_RATE;
+    fmt.mFormatID         = kAudioFormatLinearPCM;
+    fmt.mFormatFlags      = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+    fmt.mFramesPerPacket  = 1;
+    fmt.mChannelsPerFrame = 2;
+    fmt.mBitsPerChannel   = 32;
+    fmt.mBytesPerPacket   = 2 * sizeof(float);
+    fmt.mBytesPerFrame    = 2 * sizeof(float);
+
+    pthread_mutex_lock(&s_ca_lock);
+    s_ca_read_pos = s_ca_write_pos = s_ca_count = 0;
+    pthread_mutex_unlock(&s_ca_lock);
+
+    OSStatus st = AudioQueueNewOutput(&fmt, ca_audio_callback, NULL, NULL, NULL, 0, &s_ca_queue);
+    if (st != noErr || !s_ca_queue) {
+        printf("[cellAudio] AudioQueueNewOutput failed (status=%d)\n", (int)st);
+        s_ca_queue = NULL;
+        return -1;
+    }
+
+    s_ca_running = 1;
+    const u32 buf_bytes = CELL_AUDIO_BLOCK_SAMPLES * 2 * sizeof(float);
+    for (int i = 0; i < CA_NUM_BUFFERS; i++) {
+        st = AudioQueueAllocateBuffer(s_ca_queue, buf_bytes, &s_ca_bufs[i]);
+        if (st != noErr || !s_ca_bufs[i]) {
+            s_ca_running = 0;
+            AudioQueueDispose(s_ca_queue, true);
+            s_ca_queue = NULL;
+            return -1;
+        }
+        memset(s_ca_bufs[i]->mAudioData, 0, buf_bytes);
+        s_ca_bufs[i]->mAudioDataByteSize = buf_bytes;
+        AudioQueueEnqueueBuffer(s_ca_queue, s_ca_bufs[i], 0, NULL);
+    }
+
+    st = AudioQueueStart(s_ca_queue, NULL);
+    if (st != noErr) {
+        printf("[cellAudio] AudioQueueStart failed (status=%d)\n", (int)st);
+        s_ca_running = 0;
+        AudioQueueDispose(s_ca_queue, true);
+        s_ca_queue = NULL;
+        return -1;
+    }
+    printf("[cellAudio] iOS CoreAudio AudioQueue initialized (48kHz f32 stereo)\n");
+    return 0;
+}
+
+static void audio_backend_shutdown(void)
+{
+    s_ca_running = 0;
+    if (s_ca_queue) {
+        AudioQueueStop(s_ca_queue, true);
+        AudioQueueDispose(s_ca_queue, true);
+        s_ca_queue = NULL;
+    }
+}
+
+static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+{
+    if (!s_ca_queue || !stereo_samples || num_samples == 0) return;
+    pthread_mutex_lock(&s_ca_lock);
+    u32 space = CA_RING_FRAMES - s_ca_count;
+    u32 put = num_samples < space ? num_samples : space;
+    u32 first = CA_RING_FRAMES - s_ca_write_pos;
+    if (first > put) first = put;
+    if (first > 0) {
+        memcpy(&s_ca_ring[s_ca_write_pos * 2], stereo_samples, first * 2 * sizeof(float));
+    }
+    if (put > first) {
+        memcpy(&s_ca_ring[0], stereo_samples + first * 2, (put - first) * 2 * sizeof(float));
+    }
+    s_ca_write_pos = (s_ca_write_pos + put) % CA_RING_FRAMES;
+    s_ca_count += put;
+    pthread_mutex_unlock(&s_ca_lock);
+}
+
+static u32 audio_backend_queued_samples(void)
+{
+    if (!s_ca_queue) return 0;
+    pthread_mutex_lock(&s_ca_lock);
+    u32 c = s_ca_count;
+    pthread_mutex_unlock(&s_ca_lock);
+    return c;
+}
+
+#endif /* AUDIO_BACKEND_COREAUDIO */
 
 #if AUDIO_BACKEND_WASAPI
 

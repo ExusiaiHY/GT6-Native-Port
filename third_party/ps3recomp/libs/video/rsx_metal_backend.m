@@ -63,8 +63,10 @@
 #include <unistd.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
-#include <servers/bootstrap.h>
-#include <IOSurface/IOSurfaceRef.h>
+#if !TARGET_OS_IPHONE
+#  include <servers/bootstrap.h>
+#  include <IOSurface/IOSurfaceRef.h>
+#endif
 #include "rsx_host_surface.h"
 #include "rsx_commands.h"
 #include "rsx_metal_backend.h"
@@ -87,15 +89,21 @@
 
 static id<MTLDevice>       s_dev;
 static id<MTLCommandQueue> s_queue;
-static CAMetalLayer*       s_layer;      /* windowed only   */
+static CAMetalLayer*       s_layer;      /* windowed / iOS UIKit layer */
 static id<MTLTexture>      s_offscreen;  /* headless only   */
 static id<MTLTexture>      s_depth;      /* depth + stencil, both surfaces  */
+#if !TARGET_OS_IPHONE
 static NSWindow*           s_window;
+static id                  s_window_close_observer;
+#else
+static CAMetalLayer*       s_ios_external_layer;
+static atomic_int          s_ios_paused;
+static atomic_uint         s_ios_frame_count;
+static atomic_uint         s_ios_fps_x10;
+static atomic_uint         s_ios_last_draws;
+#endif
 static int                 s_headless;
 static atomic_int          s_closed;
-#if !TARGET_OS_IPHONE
-static id                  s_window_close_observer;
-#endif
 static int                 s_ready;
 static u32                 s_width  = 1280;
 static u32                 s_height = 720;
@@ -216,8 +224,32 @@ static void fps_start(void)
 }
 
 #else
-static void fps_track_drawable(id<CAMetalDrawable> drawable) { (void)drawable; }
-void rsx_metal_backend_note_guest_frame(void) {}
+static void fps_track_drawable(id<CAMetalDrawable> drawable)
+{
+    if (!drawable) return;
+    static double s_win_t0 = 0.0;
+    static u32    s_win_n  = 0;
+    [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+        const double t = shown.presentedTime > 0 ? shown.presentedTime : CACurrentMediaTime();
+        atomic_fetch_add(&s_ios_frame_count, 1u);
+        if (s_win_t0 <= 0.0) { s_win_t0 = t; s_win_n = 0; }
+        s_win_n++;
+        const double dt = t - s_win_t0;
+        if (dt >= 0.5) {
+            const float fps = (float)((double)s_win_n / dt);
+            atomic_store(&s_ios_fps_x10, (u32)(fps * 10.0f + 0.5f));
+            s_win_t0 = t;
+            s_win_n = 0;
+        }
+    }];
+}
+
+void rsx_metal_backend_note_guest_frame(void)
+{
+    atomic_fetch_add(&s_ios_last_draws, 0u);
+}
+
+void rsx_metal_backend_export_window_state(void) {}
 #endif
 
 /* ---- vertex layout ----------------------------------------------------------
@@ -502,7 +534,16 @@ static void mtl_set_render_target(void* ud, const rsx_state* state)
     u32 w = state->surface_clip_w, h = state->surface_clip_h;
     if (!w || !h || (w == s_width && h == s_height)) return;
     s_width = w; s_height = h;
+#if TARGET_OS_IPHONE
+    if (s_layer) {
+        CAMetalLayer* l = s_layer;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            l.drawableSize = CGSizeMake((CGFloat)w, (CGFloat)h);
+        });
+    }
+#else
     if (s_layer) s_layer.drawableSize = CGSizeMake((CGFloat)w, (CGFloat)h);
+#endif
     if (s_depth && create_depth() != 0)
         fprintf(stderr, "[RSX metal] depth/stencil resize to %ux%u failed; "
                         "the old buffer stays bound\n", w, h);
@@ -6211,6 +6252,15 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
     s_eng_checked_completed = 0;
     id<MTLTexture> crop_from = s_eng_crop_from;
     s_eng_crop_from = nil;
+#if TARGET_OS_IPHONE
+    if (atomic_load(&s_ios_paused)) {
+        s_eng_rec_count = 0;
+        s_eng_stage_used = 0;
+        s_eng_pending.vs_cb_bytes = 0;
+        s_eng_pending.ps_cb_bytes = 0;
+        return;
+    }
+#endif
     /* Fast path: a sync flush with zero recorded commands never needs a fresh
      * empty command buffer; only wait if a prior async command buffer is still live. */
     if (!present_dst && s_eng_rec_count == 0) {
@@ -7369,8 +7419,23 @@ int rsx_metal_backend_init(u32 width, u32 height, const char* title)
 
         int rc;
 #if TARGET_OS_IPHONE
-        s_headless = 1;
-        rc = create_offscreen();
+        if (!s_headless && s_ios_external_layer) {
+            s_layer = s_ios_external_layer;
+            void (^setup_layer)(void) = ^{
+                s_layer.device          = s_dev;
+                s_layer.pixelFormat     = MTLPixelFormatBGRA8Unorm;
+                s_layer.framebufferOnly = YES;
+                s_layer.maximumDrawableCount = 3;
+                s_layer.drawableSize    = CGSizeMake((CGFloat)s_width, (CGFloat)s_height);
+            };
+            if ([NSThread isMainThread]) setup_layer();
+            else dispatch_sync(dispatch_get_main_queue(), setup_layer);
+            atomic_store(&s_closed, 0);
+            rc = 0;
+        } else {
+            s_headless = 1;
+            rc = create_offscreen();
+        }
 #else
         /* Under a launcher (tools/host_window) the window is the launcher's.
          * Without an answer from it the run is not lost: it opens a window of
@@ -7585,6 +7650,9 @@ int rsx_metal_backend_pump_messages(void)
 void rsx_metal_backend_present(void)
 {
     if (!s_ready) return;
+#if TARGET_OS_IPHONE
+    if (atomic_load(&s_ios_paused)) return;
+#endif
     /* Under the draw engine the frame belongs to it: a host that drives the
      * flip itself (the harness, the boot smoke title) calls here, and a title
      * whose FIFO carries 0xE944 presents through the engine's own sink. */
@@ -7742,4 +7810,58 @@ u32 rsx_metal_backend_readback_center(void)
 u32 rsx_metal_backend_guest_draws(void)
 {
     return s_eng_active ? rsx_draw_engine_guest_draws() : s_last_guest_draws;
+}
+
+void rsx_metal_backend_set_ios_layer(void* ca_metal_layer, u32 width, u32 height)
+{
+#if TARGET_OS_IPHONE
+    CAMetalLayer* layer = (__bridge CAMetalLayer*)ca_metal_layer;
+    s_ios_external_layer = layer;
+    if (width >= 64 && height >= 64) {
+        s_width = width;
+        s_height = height;
+    }
+    if (layer) {
+        if (s_dev) layer.device = s_dev;
+        layer.pixelFormat     = MTLPixelFormatBGRA8Unorm;
+        layer.framebufferOnly = YES;
+        layer.maximumDrawableCount = 3;
+        layer.drawableSize    = CGSizeMake((CGFloat)s_width, (CGFloat)s_height);
+        if (s_ready && !s_headless) s_layer = layer;
+    }
+#else
+    (void)ca_metal_layer; (void)width; (void)height;
+#endif
+}
+
+void rsx_metal_backend_set_ios_paused(int paused)
+{
+#if TARGET_OS_IPHONE
+    const int p = paused ? 1 : 0;
+    atomic_store(&s_ios_paused, p);
+    if (p) {
+        eng_encode_drain();
+        if (s_inflight) {
+            for (int i = 0; i < MTL_MAX_INFLIGHT; i++)
+                dispatch_semaphore_wait(s_inflight, DISPATCH_TIME_FOREVER);
+            for (int i = 0; i < MTL_MAX_INFLIGHT; i++)
+                dispatch_semaphore_signal(s_inflight);
+        }
+    }
+#else
+    (void)paused;
+#endif
+}
+
+void rsx_metal_backend_get_ios_stats(float* out_fps, u32* out_frames, u32* out_draws)
+{
+#if TARGET_OS_IPHONE
+    if (out_fps)    *out_fps    = (float)atomic_load(&s_ios_fps_x10) / 10.0f;
+    if (out_frames) *out_frames = atomic_load(&s_ios_frame_count);
+    if (out_draws)  *out_draws  = rsx_metal_backend_guest_draws();
+#else
+    if (out_fps)    *out_fps    = 0.0f;
+    if (out_frames) *out_frames = 0u;
+    if (out_draws)  *out_draws  = rsx_metal_backend_guest_draws();
+#endif
 }

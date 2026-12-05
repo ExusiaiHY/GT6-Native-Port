@@ -11,10 +11,12 @@ enable_testing()
 # gt6vol has zero external library requirements (auto-uses ZLIB when present, built-in RFC 1951 fallback otherwise).
 add_subdirectory(tools/gt6vol)
 
-# gt6unpack requires ZLIB (optional when building on Windows without vcpkg zlib).
-find_package(ZLIB QUIET)
-if(ZLIB_FOUND)
-    add_subdirectory(tools/gt6unpack)
+# gt6unpack requires ZLIB (desktop CLI tool; skipped when cross-compiling for iOS or on Windows without zlib).
+if(NOT IOS)
+    find_package(ZLIB QUIET)
+    if(ZLIB_FOUND)
+        add_subdirectory(tools/gt6unpack)
+    endif()
 endif()
 
 # The game port: the translated program plus ps3recomp's runtime, built into one native

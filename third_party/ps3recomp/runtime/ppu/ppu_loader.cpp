@@ -132,6 +132,9 @@ static LONG WINAPI ps3_guest_ptr_veh(EXCEPTION_POINTERS* ep)
 
 extern "C" void ps3_install_guest_ptr_trap(void)
 {
+#if defined(__APPLE__) && defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+    return;
+#endif
     if (getenv("PS3_NO_GUEST_PTR_TRAP")) return;
     /* Reserve the low 4 GB in chunks; a chunk already in use just fails and is
      * skipped, which is fine -- every chunk we do get is one the bug can no
@@ -200,6 +203,9 @@ static void ps3_guest_ptr_fault(int sig, siginfo_t* si, void* uctx)
 
 extern "C" void ps3_install_guest_ptr_trap(void)
 {
+#if defined(__APPLE__) && defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+    return;
+#endif
     if (getenv("PS3_NO_GUEST_PTR_TRAP")) return;
 
     /* Leave the chunk holding the program break alone. Reserving the space just

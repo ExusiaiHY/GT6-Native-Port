@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Required on iOS/iPadOS for reserving the 4 GiB flat guest VM and >3 GB Metal assets -->
+    <key>com.apple.developer.kernel.extended-virtual-addressing</key>
+    <true/>
+    <key>com.apple.developer.kernel.increased-memory-limit</key>
+    <true/>
+    <!-- Helpful for TrollStore / self-signed installs on 12-16 GB devices -->
+    <key>com.apple.private.security.no-sandbox</key>
+    <false/>
+</dict>
+</plist>

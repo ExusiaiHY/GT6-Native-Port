@@ -38,15 +38,26 @@ static double pad_clock(unsigned long long t0_ms)
  * Backend selection
  * -----------------------------------------------------------------------*/
 
+#ifdef __APPLE__
+  #include <TargetConditionals.h>
+#endif
+
 #if defined(PS3RECOMP_PAD_USE_SDL2)
-  #define PAD_BACKEND_SDL2  1
+  #define PAD_BACKEND_SDL2   1
   #define PAD_BACKEND_XINPUT 0
+  #define PAD_BACKEND_IOS    0
 #elif defined(_WIN32)
-  #define PAD_BACKEND_SDL2  0
+  #define PAD_BACKEND_SDL2   0
   #define PAD_BACKEND_XINPUT 1
-#else
-  #define PAD_BACKEND_SDL2  1
+  #define PAD_BACKEND_IOS    0
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+  #define PAD_BACKEND_SDL2   0
   #define PAD_BACKEND_XINPUT 0
+  #define PAD_BACKEND_IOS    1
+#else
+  #define PAD_BACKEND_SDL2   1
+  #define PAD_BACKEND_XINPUT 0
+  #define PAD_BACKEND_IOS    0
 #endif
 
 #if PAD_BACKEND_XINPUT
@@ -664,7 +675,61 @@ static void pad_shutdown_backend(void)
 
 #endif /* PAD_BACKEND_SDL2 */
 
-#if defined(__APPLE__)
+#if PAD_BACKEND_IOS
+/* Native iOS/iPadOS pad bridge: implemented in ios/gt6_ios_input.m combining
+ * Bluetooth/MFi GCController + on-screen touch controls + optional tilt steer. */
+typedef struct Ps3IosPadState {
+    int connected;
+    u16 buttons;
+    u8  analog_lx;
+    u8  analog_ly;
+    u8  analog_rx;
+    u8  analog_ry;
+    u8  trigger_l2;
+    u8  trigger_r2;
+} Ps3IosPadState;
+
+__attribute__((weak)) extern void ps3_ios_pad_poll(Ps3IosPadState* out, int port);
+__attribute__((weak)) extern void ps3_ios_pad_set_rumble(int port, u16 lo, u16 hi);
+
+static void pad_init_backend(void) {}
+static void pad_shutdown_backend(void) { memset(s_rumble, 0, sizeof s_rumble); }
+
+static void pad_poll_ios(void)
+{
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+        Ps3IosPadState st;
+        memset(&st, 0, sizeof st);
+        st.analog_lx = st.analog_ly = st.analog_rx = st.analog_ry = 128;
+        if (ps3_ios_pad_poll) ps3_ios_pad_poll(&st, i);
+        PadHostState* hs = &s_host_state[i];
+        if (!st.connected && i > 0) {
+            pad_host_release(hs);
+            continue;
+        }
+        hs->connected      = st.connected || (i == 0);
+        hs->buttons        = st.buttons;
+        hs->analog_lx      = st.analog_lx;
+        hs->analog_ly      = st.analog_ly;
+        hs->analog_rx      = st.analog_rx;
+        hs->analog_ry      = st.analog_ry;
+        hs->trigger_l2     = st.trigger_l2;
+        hs->trigger_r2     = st.trigger_r2;
+        hs->press_up       = (st.buttons & CELL_PAD_CTRL_UP)       ? 255 : 0;
+        hs->press_down     = (st.buttons & CELL_PAD_CTRL_DOWN)     ? 255 : 0;
+        hs->press_left     = (st.buttons & CELL_PAD_CTRL_LEFT)     ? 255 : 0;
+        hs->press_right    = (st.buttons & CELL_PAD_CTRL_RIGHT)    ? 255 : 0;
+        hs->press_triangle = (st.buttons & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
+        hs->press_circle   = (st.buttons & CELL_PAD_CTRL_CIRCLE)   ? 255 : 0;
+        hs->press_cross    = (st.buttons & CELL_PAD_CTRL_CROSS)    ? 255 : 0;
+        hs->press_square   = (st.buttons & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
+        hs->press_l1       = (st.buttons & CELL_PAD_CTRL_L1)       ? 255 : 0;
+        hs->press_r1       = (st.buttons & CELL_PAD_CTRL_R1)       ? 255 : 0;
+    }
+}
+#endif /* PAD_BACKEND_IOS */
+
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 /* macOS keyboard fallback for port 0 when no SDL2 gamepad is attached.
  * Uses CGEventSourceKeyState (Carbon kVK_* virtual keycodes) and checks
  * NSWorkspace.frontmostApplication.processIdentifier against both getpid()
@@ -838,8 +903,10 @@ static void pad_poll_backend(void)
         pad_poll_xinput();
 #elif PAD_BACKEND_SDL2
         pad_poll_sdl2();
+#elif PAD_BACKEND_IOS
+        pad_poll_ios();
 #endif
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || (defined(__APPLE__) && !TARGET_OS_IPHONE)
         if (!s_host_state[0].connected) pad_poll_keyboard();
 #endif
     }
@@ -1608,6 +1675,8 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
         vib.wRightMotorSpeed = (WORD)hi;
         if (p_xi_set_state) p_xi_set_state((DWORD)port_no, &vib);
     }
+#elif PAD_BACKEND_IOS
+    if (ps3_ios_pad_set_rumble) ps3_ios_pad_set_rumble((int)port_no, lo, hi);
 #endif
 
 #if PAD_BACKEND_SDL2

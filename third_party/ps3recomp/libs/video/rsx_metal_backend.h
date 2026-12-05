@@ -59,6 +59,13 @@ void rsx_metal_backend_present(void);
  * does not claim any display presentations and leaves the tracker disabled. */
 void rsx_metal_backend_note_guest_frame(void);
 
+/* Optional iOS/iPadOS UIKit bridge: bind a CAMetalLayer owned by a UIView before
+ * rsx_metal_backend_init() (and on layout/orientation changes), pause/resume GPU
+ * submissions cleanly across background transitions, and query live FPS stats. */
+void rsx_metal_backend_set_ios_layer(void* ca_metal_layer, u32 width, u32 height);
+void rsx_metal_backend_set_ios_paused(int paused);
+void rsx_metal_backend_get_ios_stats(float* out_fps, u32* out_frames, u32* out_draws);
+
 /* --- test hooks ---------------------------------------------------------- */
 
 /* The clear colour most recently set via NV4097_SET_COLOR_CLEAR_VALUE, in the

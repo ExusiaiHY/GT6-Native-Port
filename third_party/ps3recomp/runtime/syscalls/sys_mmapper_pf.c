@@ -61,8 +61,20 @@
 #include <dlfcn.h>
 #endif
 #ifdef __APPLE__
+#include <TargetConditionals.h>
 #include <mach/mach_init.h>
-#include <mach/mach_vm.h>
+#if TARGET_OS_IPHONE
+#  include <mach/vm_prot.h>
+#  include <mach/vm_inherit.h>
+#  include <mach/vm_statistics.h>
+extern kern_return_t vm_remap(vm_map_t target_task, vm_address_t* target_address,
+                              vm_size_t size, vm_address_t mask, int flags,
+                              vm_map_t src_task, vm_address_t src_address,
+                              boolean_t copy, vm_prot_t* cur_protection,
+                              vm_prot_t* max_protection, vm_inherit_t inheritance);
+#else
+#  include <mach/mach_vm.h>
+#endif
 #endif
 
 #define MM_PAGE        0x10000u          /* lv2's 64 KB page */
@@ -370,15 +382,25 @@ int32_t ps3_mm_map(uint32_t addr, uint32_t mem_id)
          * faulting, corrupting PDIPFS demand-paged blocks mid-load. */
         int installed = 0;
         if (o->backing) {
-            mach_vm_address_t dst = (mach_vm_address_t)(uintptr_t)(vm_base + addr);
             vm_prot_t cur_prot = VM_PROT_READ | VM_PROT_WRITE;
             vm_prot_t max_prot = VM_PROT_READ | VM_PROT_WRITE;
+#if TARGET_OS_IPHONE
+            vm_address_t dst = (vm_address_t)(uintptr_t)(vm_base + addr);
+            kern_return_t kr = vm_remap(
+                mach_task_self(), &dst, (vm_size_t)o->size, 0,
+                VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                mach_task_self(), (vm_address_t)(uintptr_t)o->backing,
+                TRUE /* copy-on-write snapshot */,
+                &cur_prot, &max_prot, VM_INHERIT_NONE);
+#else
+            mach_vm_address_t dst = (mach_vm_address_t)(uintptr_t)(vm_base + addr);
             kern_return_t kr = mach_vm_remap(
                 mach_task_self(), &dst, (mach_vm_size_t)o->size, 0,
                 VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
                 mach_task_self(), (mach_vm_address_t)(uintptr_t)o->backing,
                 TRUE /* copy-on-write snapshot */,
                 &cur_prot, &max_prot, VM_INHERIT_NONE);
+#endif
             if (kr == KERN_SUCCESS &&
                 (cur_prot & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE)) {
                 installed = 1;

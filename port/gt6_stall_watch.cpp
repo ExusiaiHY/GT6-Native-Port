@@ -24,8 +24,13 @@
 #endif
 #include <windows.h>
 #else
+#ifdef __APPLE__
+#  include <TargetConditionals.h>
+#endif
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
+#if !(defined(__APPLE__) && TARGET_OS_IPHONE)
+#  include <mach/mach_vm.h>
+#endif
 #include <pthread.h>
 #include <unistd.h>
 #endif
@@ -45,6 +50,11 @@ bool peek(uint32_t ea, void* out, size_t n)
 #ifdef _WIN32
     SIZE_T got = 0;
     return ReadProcessMemory(GetCurrentProcess(), vm_base + ea, out, n, &got) != 0 && got == n;
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+    vm_size_t got = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)(uintptr_t)(vm_base + ea),
+                             n, (vm_address_t)(uintptr_t)out, &got) == KERN_SUCCESS &&
+           got == n;
 #else
     mach_vm_size_t got = 0;
     return mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)(uintptr_t)(vm_base + ea),

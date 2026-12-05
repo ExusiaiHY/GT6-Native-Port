@@ -1749,7 +1749,12 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     int prc = EINVAL;
-    if (pthread_attr_setstacksize(&attr, 256u << 20) == 0)
+#if defined(__APPLE__) && defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+    const size_t spu_stack = 8u << 20;
+#else
+    const size_t spu_stack = 256u << 20;
+#endif
+    if (pthread_attr_setstacksize(&attr, spu_stack) == 0)
         prc = pthread_create(&th, &attr, spu_async_thread, j);
     pthread_attr_destroy(&attr);
     /* A host that will not reserve that much still gets the thread, on the

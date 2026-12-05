@@ -146,6 +146,14 @@ if(WIN32)
         dbghelp     # SymFromAddr / stack traces
     )
     target_compile_definitions(ps3recomp_runtime PRIVATE _CRT_SECURE_NO_WARNINGS)
+elseif(IOS)
+    # iOS / iPadOS uses native CoreAudio (AudioQueue) + GCController/Touch + Metal,
+    # zero SDL2 dependency.
+    find_package(Threads REQUIRED)
+    target_link_libraries(ps3recomp_runtime PRIVATE Threads::Threads)
+    target_link_libraries(ps3recomp_runtime PUBLIC z)
+    target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_HAVE_ZLIB=1)
+    message(STATUS "  iOS/iPadOS:   native AudioQueue + GCController/Touch + Metal (zero SDL2)")
 else()
     # cellPad and cellAudio select their SDL2 backends unconditionally off
     # Windows (see PAD_BACKEND_SDL2 / AUDIO_BACKEND_SDL2), so SDL2 is required
@@ -173,13 +181,30 @@ else()
     target_link_libraries(ps3recomp_runtime PRIVATE Threads::Threads)
 endif()
 
-if(APPLE)
+if(IOS)
+    target_link_libraries(ps3recomp_runtime PUBLIC
+        "-framework Metal"
+        "-framework QuartzCore"
+        "-framework CoreGraphics"
+        "-framework Foundation"
+        "-framework UIKit"
+        "-framework AudioToolbox"
+        "-framework AVFoundation"
+        "-framework GameController"
+        "-framework CoreMotion"
+    )
+    set_source_files_properties(
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_metal_backend.m"
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    message(STATUS "  Metal:        iOS/iPadOS RSX backend enabled (rsx_metal_backend.m)")
+elseif(APPLE)
     target_link_libraries(ps3recomp_runtime PUBLIC
         "-framework Metal"
         "-framework QuartzCore"
         "-framework Foundation"
         "-framework AppKit"
         "-framework ApplicationServices"
+        z
     )
     set_source_files_properties(
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_metal_backend.m"
@@ -232,7 +257,7 @@ endif()
 #           the standalone binary as an imported target and fails to load
 #           without it)
 set(PS3RECOMP_MSL_TRANSLATION OFF)
-if(UNIX)
+if(UNIX AND NOT IOS)
     find_package(glslang CONFIG QUIET)
 
     # spirv-cross's C API. Debian ships it as a shared library and Homebrew as
@@ -466,7 +491,7 @@ if(PS3RECOMP_BUILD_TESTS)
     add_subdirectory(libs/codec/tests)
     # cellGcm's FIFO walker without a backend: where GET_REPORT writes for
     # each report DMA context. Links the runtime like the POSIX host below.
-    if(UNIX)
+    if(UNIX AND NOT IOS)
         add_subdirectory(tests/gcm_reports)
     endif()
     # PS3_LOG_FIRST, the saturating counter behind the "first n times" log lines.
@@ -550,7 +575,7 @@ endif()
 # run. Builds on any POSIX host: it picks Metal on Apple and the null backend's
 # headless software path everywhere else, so Linux -- which has no real backend
 # yet -- can still run the whole guest command stream end to end in CI.
-if(UNIX)
+if(UNIX AND NOT IOS)
     add_executable(ps3recomp_host
         runtime/host/host_posix.c
         runtime/host/host_stubs.c
@@ -651,7 +676,7 @@ endif()
 #
 # The HLE NID table is generated exactly as a port generates it, so the smoke
 # title's firmware imports resolve through the same bridge a game's do.
-if(UNIX)
+if(UNIX AND NOT IOS)
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(NOT Python3_Interpreter_FOUND)
         message(STATUS "  Boot smoke:   no python3; ps3recomp_boot_smoke not built")

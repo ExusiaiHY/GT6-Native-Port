@@ -105,7 +105,10 @@ static inline int gt6_mkdir(const char* p)    { return mkdir(p, 0755); }
 #endif
 
 #if defined(__APPLE__)
-#include <mach-o/dyld.h>   /* _NSGetExecutablePath */
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE
+#  include <mach-o/dyld.h>   /* _NSGetExecutablePath */
+#endif
 #include <CommonCrypto/CommonDigest.h>   /* CC_SHA256: which EMAIN.SELF is on disk (D44) */
 #include <CoreFoundation/CoreFoundation.h>   /* the main thread's run loop, see run_guest */
 #include <pthread.h>
@@ -594,7 +597,7 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
 /* ---------------------------------------------------------------------------
  * Running the guest
  * -----------------------------------------------------------------------*/
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 /* AppKit only runs on the process's main thread. The Metal backend creates
  * its window and pumps its events with dispatch_sync onto the main queue
  * when it is called from any other thread, as it is from the frame clock.
@@ -841,7 +844,9 @@ static void gt6_exitspawn(const char* path, const char* const* argv, const char*
         printf("[exitspawn] the play folder's EMAIN.SELF is another executable: %s %s\n",
                obin.c_str(), oelf.c_str());
     fflush(stdout);
-#ifdef _WIN32
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    fprintf(stderr, "[exitspawn] iOS sandbox forbids execv; ignoring exitspawn for %s\n", path);
+#elif defined(_WIN32)
     const char* const args[] = { obin.c_str(), oelf.c_str(), nullptr };
     intptr_t rc = _spawnv(_P_WAIT, obin.c_str(), args);
     if (rc >= 0) _exit((int)rc);
@@ -871,7 +876,11 @@ static void configure_game_params(void)
     cellGame_init_from_paramsfo(sfo);
 }
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+extern "C" int gt6_port_main(int argc, char** argv)
+#else
 int main(int argc, char** argv)
+#endif
 {
     ps3_thread_name("main");   /* the run loop's thread (D123 ledger) */
     if (argc < 2) {
@@ -879,7 +888,7 @@ int main(int argc, char** argv)
         return 2;
     }
     {   /* for an exit-spawn: the binary and the ELF to start again */
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
         uint32_t sz = sizeof s_self_exe;
         if (_NSGetExecutablePath(s_self_exe, &sz) != 0)
             snprintf(s_self_exe, sizeof s_self_exe, "%s", argv[0]);
@@ -907,6 +916,7 @@ int main(int argc, char** argv)
     if (!configure_vfs_roots())
         return 1;
     {   /* D44: run the build of the EMAIN.SELF the play folder holds */
+#if !(defined(__APPLE__) && TARGET_OS_IPHONE)
         std::string obin, oelf;
         if (!getenv("GT6_IMAGE_SWITCHED") && gt6_other_image(obin, oelf)) {
             gt6_setenv("GT6_IMAGE_SWITCHED", "1", 1);
@@ -926,6 +936,7 @@ int main(int argc, char** argv)
                     strerror(errno));
 #endif
         }
+#endif
         gt6_unsetenv("GT6_IMAGE_SWITCHED");
         printf("[image] this binary: %s (SELF sha256 %.16s...)\n", GT6_LIFT_ELF_PATH, GT6_SELF_SHA256);
     }

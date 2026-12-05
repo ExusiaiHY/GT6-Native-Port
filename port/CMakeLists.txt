@@ -18,13 +18,15 @@
 # explicit -O1/-O2 levels (D30), macOS arm64 only.
 
 set(GT6_HOST_OK FALSE)
-if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+if(IOS AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+    set(GT6_HOST_OK TRUE)
+elseif(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
     set(GT6_HOST_OK TRUE)
 elseif(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64|x64)$")
     set(GT6_HOST_OK TRUE)
 endif()
 if(NOT GT6_HOST_OK)
-    message(FATAL_ERROR "The GT6 port builds on macOS arm64 or Windows x86_64 "
+    message(FATAL_ERROR "The GT6 port builds on macOS arm64, iOS/iPadOS arm64, or Windows x86_64 "
                         "(this host: ${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR}).")
 endif()
 if(WIN32 AND NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
@@ -373,12 +375,23 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/gt6.image.pending"
 # ---------------------------------------------------------------------------
 # The game executable
 # ---------------------------------------------------------------------------
+set(GT6_IOS_SOURCES "")
+if(IOS)
+    enable_language(OBJC)
+    set(GT6_IOS_SOURCES
+        "${GT6_REPO}/ios/gt6_ios_app.m"
+        "${GT6_REPO}/ios/gt6_ios_input.m"
+    )
+    set_source_files_properties(${GT6_IOS_SOURCES} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+endif()
+
 add_executable(gt6
     main.cpp
     gt6_overrides.cpp
     gt6_spurs.cpp
     gt6_page_guard.cpp
     gt6_stall_watch.cpp
+    ${GT6_IOS_SOURCES}
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
     ${RECOMP_SOURCES}
@@ -399,6 +412,12 @@ elseif(WIN32)
         INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
         COMPILE_DEFINITIONS "SPU_USE_DISPATCH_MT;SPU_CALL_FAST_PATH;SPU_WRCH_INLINE=1"
         COMPILE_OPTIONS "-O3;-mavx2;-msse4.1;-ffp-contract=off")
+elseif(IOS)
+    # ARMv8.5-A (apple-a15): native peak speed on iPad Pro M2 (2022) and iPhone 17 Pro Max (A19 Pro).
+    set_source_files_properties(${SPU_SOURCES} PROPERTIES
+        INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
+        COMPILE_DEFINITIONS "SPU_USE_DISPATCH_MT;SPU_CALL_FAST_PATH;SPU_WRCH_INLINE=1"
+        COMPILE_OPTIONS "-O3;-mcpu=apple-a15")
 else()
     set_source_files_properties(${SPU_SOURCES} PROPERTIES
         INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
@@ -415,7 +434,9 @@ target_include_directories(gt6 PRIVATE
     "${PS3RECOMP_DIR}/runtime/syscalls"
     "${PS3RECOMP_DIR}/runtime/platform"
     "${PS3RECOMP_DIR}/libs/video"
+    "${PS3RECOMP_DIR}/libs/input"
     "${PS3RECOMP_DIR}/libs/filesystem"
+    "${GT6_REPO}/ios"
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_BINARY_DIR}"
 )
@@ -468,6 +489,17 @@ elseif(WIN32)
     )
     set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
         COMPILE_OPTIONS "-w;-ffp-contract=off;-O2;-mavx2;-msse4.1;-DPPU_FAST_FP")
+elseif(IOS)
+    target_compile_options(ps3recomp_runtime PRIVATE -O3 -mcpu=apple-a15)
+    target_compile_options(gt6 PRIVATE
+        -Wall -Wextra -Wno-unused-parameter
+        -fno-strict-aliasing
+        -mcpu=apple-a15
+        -fwrapv
+        $<$<NOT:$<CONFIG:Debug,Release,RelWithDebInfo,MinSizeRel>>:-O1>
+    )
+    set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
+        COMPILE_OPTIONS "-w;-ffp-contract=off;-O2;-mcpu=apple-a15;-DPPU_FAST_FP")
 else()
     target_compile_options(ps3recomp_runtime PRIVATE -O3 -mcpu=native)
     target_compile_options(gt6 PRIVATE
@@ -484,9 +516,9 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
-# The window launcher (macOS only; on Windows gt6.exe owns its Win32 Vulkan window)
+# The window launcher (macOS only; iOS uses UIKit GT6MetalView, Windows uses Win32 Vulkan)
 # ---------------------------------------------------------------------------
-if(APPLE)
+if(APPLE AND NOT IOS)
     enable_language(OBJC)
     add_executable(gt6_window "${PS3RECOMP_DIR}/tools/host_window/host_window.m")
     target_include_directories(gt6_window PRIVATE "${PS3RECOMP_DIR}/libs/video")
